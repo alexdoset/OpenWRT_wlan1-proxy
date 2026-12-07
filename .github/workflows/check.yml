@@ -1,0 +1,41 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Синтаксис (sh -n)
+        run: |
+          set -e
+          for f in wlan1 install.sh lib/*.sh; do
+            [ -f "$f" ] || continue
+            echo "sh -n $f"; sh -n "$f"
+          done
+
+      - name: shellcheck
+        run: |
+          set -e
+          files="wlan1 install.sh"
+          for f in lib/*.sh; do [ -f "$f" ] && files="$files $f"; done
+          # shellcheck уже установлен на runner ubuntu-latest
+          shellcheck -s sh -S warning $files
+
+      - name: Версия совпадает с CHANGELOG и тегом
+        run: |
+          set -e
+          VERSION=$(sed -n 's/^VERSION="\(.*\)"/\1/p' wlan1 | head -n1)
+          [ -n "$VERSION" ] || { echo "в wlan1 не найден VERSION"; exit 1; }
+          grep -q "^## \[$VERSION\]" CHANGELOG.md || { echo "в CHANGELOG.md нет записи для версии $VERSION"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "тег $GITHUB_REF_NAME не совпадает с VERSION=$VERSION"; exit 1
+          fi
+          echo "версия $VERSION — ок"

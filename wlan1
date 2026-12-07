@@ -1,0 +1,1006 @@
+#!/bin/sh
+# wlan1 on [сеть] | off | status | scan [сек] | add <сеть> | del <сеть> | list | saved [scan [сек]] | test [адрес] | version | <сеть> | --install
+VERSION="1.0.0"
+IF=wlan1
+DIR=/etc/wlan1
+DEF_NET=Bob
+RATES=""   # общий потолок скоростей 2.4 ГГц (пусто = без ограничения)
+RATES_RTL8187="1 2 5.5 11 6 9 12 18"   # потолок скоростей только для старого адаптера rtl8187
+TBL=100
+PREF=100
+PREF_BAN=101
+PREF_LAN=99
+PX_UID=10800
+SOCKS_PORT=10800
+HTTP_PORT=10801
+PORTS_FILE=/root/syncthing/Zametki_ALL/Other/OWRT/wlan1-proxy-ports.txt   # список «SSID - порт»
+PORT_BASE=20800          # порт первой сети, если список пуст
+NET_PROXY_TYPE=socks     # прокси «по сети»: socks (SOCKS5) или http
+LOG_FILE=/root/syncthing/Zametki_ALL/Other/OWRT/wlan1-OWRT-log.txt   # журнал подключений
+LOG_DATE_FMT='%Y.%d.%m %H-%M-%S'   # формат даты в журнале: ГГГГ.ДД.ММ чч-мм-сс
+WATCH_SECS=5             # как часто наблюдатель проверяет связь, с
+DNS_MAIN="1.1.1.1 8.8.8.8"
+ALLOW="192.168.100.0/24,172.29.0.0/16"
+LISTEN_IFS="br-lan zthnhc7zqq"
+RUN=/var/run
+WPA_PID=$RUN/wlan1-wpa.pid
+DHCP_PID=$RUN/wlan1-dhcp.pid
+PX_PID=$RUN/wlan1-3proxy.pid
+PX_CFG=$RUN/wlan1-3proxy.cfg
+NET_FILE=$RUN/wlan1.net
+DNS_FILE=$RUN/wlan1.dns
+NETPORT_FILE=$RUN/wlan1.netport
+NETSSID_FILE=$RUN/wlan1.ssid
+EXTIP_FILE=$RUN/wlan1.extip
+LOG_STATE=$RUN/wlan1.logstate
+WATCH_PID=$RUN/wlan1-watch.pid
+SCAN_RAW=/tmp/wlan1-scan.raw
+SCAN_LIST=/tmp/wlan1-scan.list
+
+ifip()      { ip -4 -o addr show dev "$1" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1; }
+alive()     { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+killpid()   { [ -f "$1" ] || return; p=$(cat "$1"); kill "$p" 2>/dev/null; n=0; while kill -0 "$p" 2>/dev/null && [ $n -lt 3 ]; do sleep 1; n=$((n+1)); done; kill -9 "$p" 2>/dev/null; rm -f "$1"; }
+link_info() { iw dev "$IF" link 2>/dev/null; }
+connected() { link_info | grep -q '^Connected'; }
+hexof()     { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+safename()  { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+
+HOSTS_FILE=$DIR/hostnames.txt
+TRUST_FILE=$DIR/trusted
+DHCP_VENDOR="MSFT 5.0"
+
+rand_hex() { head -c 4096 /dev/urandom | tr -dc "$2" | head -c "$1"; }
+
+rand_mac() {
+    h=$(rand_hex 12 '0-9a-f')
+    x=$(echo 26ae | cut -c$(( 0x$(echo "$h" | cut -c2) % 4 + 1 )))
+    echo "$(echo "$h" | cut -c1)$x$(echo "$h" | cut -c3-12)" | sed 's/\(..\)/\1:/g; s/:$//'
+}
+
+pick_hostname() {
+    hn=""
+    if [ -f "$HOSTS_FILE" ]; then
+        list=$(awk 'NF && $1 !~ /^#/ {print $1}' "$HOSTS_FILE" | tr -d '\r')
+        cnt=$(echo "$list" | grep -c .)
+        if [ "$cnt" -gt 0 ]; then
+            r=1$(rand_hex 6 '0-9')
+            hn=$(echo "$list" | sed -n "$(( r % cnt + 1 ))p")
+        fi
+    fi
+    hn=$(echo "$hn" | tr -cd 'A-Za-z0-9-' | cut -c1-30)
+    [ -n "$hn" ] || hn="DESKTOP-$(rand_hex 7 'A-Z0-9')"
+    echo "$hn"
+}
+
+is_trusted() { [ -f "$TRUST_FILE" ] && grep -qxF "$1" "$TRUST_FILE"; }
+
+apply_identity() {   # $1 = имя профиля; MAC меняется только на опущенном интерфейсе
+    ip link set dev "$IF" down 2>/dev/null
+    REAL=$(cat /sys/class/net/$IF/phy80211/macaddress 2>/dev/null)
+    [ -n "$REAL" ] || REAL=$(cat /sys/class/net/$IF/address)
+    if is_trusted "$1"; then
+        NEWMAC="$REAL"; HN=$(cat /proc/sys/kernel/hostname); VEND="udhcp 1.33.2"; MODE="доверенная"
+    else
+        NEWMAC=$(rand_mac); HN=$(pick_hostname); VEND="$DHCP_VENDOR"; MODE="маскировка"
+    fi
+    ip link set dev "$IF" address "$NEWMAC" 2>/dev/null || { echo "(не удалось сменить MAC, работаю с текущим)"; NEWMAC=$(cat /sys/class/net/$IF/address); }
+    echo "$HN" > /var/run/wlan1.hostname
+    logger -t wlan1-id "[$MODE] сеть=$1 MAC=$NEWMAC имя=$HN"
+}
+
+mac_scan() { ip link set dev "$IF" address "$(rand_mac)" 2>/dev/null; }
+
+# ---- порт прокси «по сети»: берётся из списка PORTS_FILE по SSID ----
+BOM=$(printf '\357\273\277')
+
+port_busy() { netstat -tln 2>/dev/null | awk '{print $4}' | grep -q ":$1\$"; }
+
+assign_net_port() {   # $1 = SSID (текст) -> NPORT (пусто = прокси сети не запускать), NSVC, NKIND
+    NPORT=""; ns="$1"; nnew=0
+    case "$NET_PROXY_TYPE" in http) NSVC=proxy; NKIND=HTTP ;; *) NSVC=socks; NKIND=SOCKS5 ;; esac
+    [ -n "$ns" ] || return 1
+    nd=$(dirname "$PORTS_FILE")
+    mkdir -p "$nd" 2>/dev/null || { echo "(прокси сети не запущен: не могу создать каталог $nd)"; return 1; }
+    if [ ! -f "$PORTS_FILE" ]; then
+        printf '%s\n' "# Порты прокси по сетям. Формат строки: <SSID> - <порт>" \
+            "# Новая сеть при первом подключении получает порт «последний в списке + 1» и дописывается сюда." \
+            "# Порты можно менять вручную; список читается при каждом подключении (wlan1 on)." \
+            "# Строки с # в начале игнорируются. Примеры (уберите # чтобы включить):" \
+            "# MyWi-Fi_SSID - 20800" \
+            "# My-Smartphone - 20801" \
+            "# Cafe - Guest - 20802" \
+            > "$PORTS_FILE" || { echo "(не могу создать $PORTS_FILE)"; return 1; }
+        echo "создан список портов: $PORTS_FILE"
+    fi
+    res=$(sed "1s/^$BOM//" "$PORTS_FILE" | tr -d '\r' \
+        | NET_SSID="$ns" NET_RESV1="$SOCKS_PORT" NET_RESV2="$HTTP_PORT" NET_BASE="$PORT_BASE" awk '
+BEGIN { want = ENVIRON["NET_SSID"]; sp = ENVIRON["NET_RESV1"] + 0; hp = ENVIRON["NET_RESV2"] + 0; base = ENVIRON["NET_BASE"] + 0 }
+/^[ \t]*(#|$)/ { next }
+{
+    rest = $0; off = 0; pos = 0
+    while ((i = index(rest, " - ")) > 0) { pos = off + i; off += i + 2; rest = substr(rest, i + 3) }
+    if (!pos) { print "WARN|" NR "|нет разделителя \" - \" (формат: SSID - порт)"; next }
+    name = substr($0, 1, pos - 1); p = substr($0, pos + 3)
+    gsub(/^[ \t]+|[ \t]+$/, "", p)
+    ok = (p ~ /^[0-9]+$/ && p + 0 >= 1024 && p + 0 <= 65535 && p + 0 != sp && p + 0 != hp)
+    if (ok) { used[p + 0] = 1; last = p + 0 }
+    if (!found && name == want) { found = 1; fok = ok; fp = p; fl = NR }
+}
+END {
+    if (found) { if (fok) print "OK|" (fp + 0); else print "BAD|" fl "|" fp; exit }
+    c = last ? last + 1 : base
+    while ((c in used) || c == sp || c == hp) c++
+    if (c > 65535) print "FULL"; else print "NEW|" c
+}')
+    printf '%s\n' "$res" | sed -n 's/^WARN|\([0-9]*\)|\(.*\)/(список портов: строка \1 — \2)/p'
+    r=$(printf '%s\n' "$res" | grep -E '^(OK|BAD|NEW|FULL)' | head -n1)
+    case "$r" in
+        OK\|*)  NPORT=${r#OK|} ;;
+        NEW\|*) NPORT=${r#NEW|}; nnew=1 ;;
+        BAD\|*) b=${r#BAD|}
+                printf '%s\n' "(прокси сети не запущен: в списке, строка ${b%%|*}, порт «${b#*|}» для «$ns» некорректен — нужно число 1024-65535, не $SOCKS_PORT и не $HTTP_PORT)"
+                return 1 ;;
+        *)      echo "(прокси сети не запущен: в списке не осталось свободных портов)"; return 1 ;;
+    esac
+    if port_busy "$NPORT"; then
+        echo "(прокси сети не запущен: порт $NPORT занят другой программой — поправьте порт в $PORTS_FILE)"
+        NPORT=""; return 1
+    fi
+    if [ "$nnew" = 1 ]; then
+        [ -n "$(tail -c 1 "$PORTS_FILE")" ] && echo >> "$PORTS_FILE"
+        printf '%s - %s\n' "$ns" "$NPORT" >> "$PORTS_FILE"
+        printf '%s\n' "в список портов добавлено: $ns - $NPORT"
+    fi
+    return 0
+}
+
+cmd_install() {
+    DEST=/usr/bin/wlan1
+    SELF=$(readlink -f "$0" 2>/dev/null); [ -n "$SELF" ] || SELF=$0
+    [ -f "$SELF" ] || { echo "не нашёл файл скрипта ($0)"; exit 1; }
+    if [ "$SELF" = "$(readlink -f "$DEST" 2>/dev/null)" ]; then
+        chmod +x "$DEST"; echo "уже установлен: $DEST"; exit 0
+    fi
+    [ "$(id -u)" = 0 ] || { echo "нужен root"; exit 1; }
+    UPD=0; [ -f "$DEST" ] && UPD=1
+    tr -d '\r' < "$SELF" > "$DEST.new" && chmod +x "$DEST.new" && mv -f "$DEST.new" "$DEST" \
+        || { rm -f "$DEST.new"; echo "не удалось установить в $DEST"; exit 1; }
+    if [ $UPD = 1 ]; then echo "обновлён: $DEST (версия $VERSION)"; else echo "установлен: $DEST (версия $VERSION)"; fi
+    SRCD=$(dirname "$SELF")
+    for lf in wlan1-lib.sh wlan1-dhcp.sh; do
+        for cand in "$SRCD/lib/$lf" "$SRCD/$lf"; do
+            [ -f "$cand" ] || continue
+            tr -d '\r' < "$cand" > "/usr/lib/$lf.new" && chmod +x "/usr/lib/$lf.new" && mv -f "/usr/lib/$lf.new" "/usr/lib/$lf" \
+                && echo "установлен: /usr/lib/$lf"
+            break
+        done
+    done
+    [ -f /usr/lib/wlan1-lib.sh ] || echo "ВНИМАНИЕ: нет /usr/lib/wlan1-lib.sh — скрипт ставит только себя, вспомогательные файлы нужно положить отдельно"
+}
+
+# ---- wlan1 test <IP|домен|URL>: доступность адреса через wlan1 ----
+TEST_DIR=/tmp/wlan1-test
+TEST_T=10   # таймаут HTTP-проб, с
+TEST_DEFAULT=1.1.1.1   # адрес для быстрой проверки: wlan1 test без аргумента
+
+curl_why() {   # код возврата curl -> пояснение
+    case "$1" in
+        6)   echo "имя не разрешилось (DNS)" ;;
+        7)   echo "не удалось соединиться (порт закрыт / нет маршрута)" ;;
+        28)  echo "таймаут" ;;
+        35|51|52|53|54|58|59|60|77|83) echo "ошибка TLS (curl rc=$1)" ;;
+        56)  echo "соединение сброшено" ;;
+        97)  echo "прокси не смог открыть соединение (DNS или блокировка)" ;;
+        127) echo "curl не установлен" ;;
+        *)   echo "curl rc=$1" ;;
+    esac
+}
+
+test_http() {   # $1 = файл результата, $2 = URL, $3 = direct | proxy
+    o=$1; u=$2
+    if [ "$3" = proxy ]; then set -- --socks5-hostname "$TEST_PX:$SOCKS_PORT"; else set -- --interface "$TEST_SRC"; fi
+    out=$(curl -4 -s -o /dev/null -m "$TEST_T" -w '%{http_code} %{time_total} %{remote_ip}' "$@" "$u" 2>/dev/null); rc=$?
+    note=""
+    if [ "$rc" = 60 ] || [ "$rc" = 77 ]; then   # сертификат не проверился: проверяем доступность без проверки
+        out=$(curl -4 -k -s -o /dev/null -m "$TEST_T" -w '%{http_code} %{time_total} %{remote_ip}' "$@" "$u" 2>/dev/null); rc=$?
+        note=" (сертификат не прошёл проверку: нет ca-bundle или подмена)"
+    fi
+    echo "$rc|$out|$note" > "$o"
+}
+
+fmt_http() {   # файл результата -> строка для вывода
+    r=$(cat "$1" 2>/dev/null)
+    rc=${r%%|*}; r=${r#*|}; out=${r%%|*}; note=${r#*|}
+    if [ "$rc" = 0 ]; then
+        set -- $out
+        if [ "$1" = 000 ]; then echo "не доступен — нет HTTP-ответа"; return; fi
+        t=$(awk -v t="$2" 'BEGIN{printf "%.2f", t}')
+        echo "доступен — HTTP $1, $t с$note"
+    else
+        echo "не доступен — $(curl_why "$rc")"
+    fi
+}
+
+test_ping() {
+    po=$(ping -c 3 -W 3 -I "$TEST_SRC" "$HOST" 2>&1); echo $? > "$TEST_DIR/ping.rc"
+    printf '%s\n' "$po" > "$TEST_DIR/ping.out"
+}
+
+cmd_test() {
+    [ -d "/sys/class/net/$IF" ] || { echo "интерфейс $IF не найден (адаптер не определился: lsusb -t; dmesg | tail)"; exit 1; }
+    alive "$WPA_PID" || { echo "wlan1: OFF — тест работает только при активном подключении (wlan1 on)"; exit 1; }
+    connected || { echo "wlan1: ON, но не подключено к сети — тест недоступен"; exit 1; }
+    TEST_SRC=$(ifip "$IF")
+    [ -n "$TEST_SRC" ] || { echo "wlan1: подключено, но IP от DHCP ещё нет — повторите через несколько секунд"; exit 1; }
+    ip route show table "$TBL" 2>/dev/null | grep -q '^default' || { echo "wlan1: нет маршрута по умолчанию (шлюз не получен) — тест недоступен"; exit 1; }
+
+    T=${1:-$TEST_DEFAULT}
+    case "$T" in *[[:space:]]*) echo "адрес не должен содержать пробелов"; exit 1 ;; esac
+    case "$T" in
+        http://*|https://*) SCH=${T%%://*}; REST=${T#*://} ;;
+        *://*)              echo "поддерживаются только http:// и https://"; exit 1 ;;
+        *)                  SCH=""; REST=$T ;;
+    esac
+    HP=${REST%%[/?#]*}; TAIL=${REST#"$HP"}; HP=${HP##*@}
+    HOST=${HP%%:*}; PORT=""; case "$HP" in *:*) PORT=${HP#*:} ;; esac
+    case "$HOST" in ''|-*|*[!A-Za-z0-9._-]*) echo "некорректный адрес: $T (нужен IPv4, домен ASCII/punycode или URL http(s)://...; IPv6 не поддерживается)"; exit 1 ;; esac
+    case "$PORT" in *[!0-9]*) echo "некорректный порт в адресе: $T"; exit 1 ;; esac
+    if [ -n "$PORT" ] && { [ ${#PORT} -gt 5 ] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; }; then echo "некорректный порт: $PORT"; exit 1; fi
+
+    if [ -n "$SCH" ]; then URLS="$T"
+    else
+        case "$PORT" in
+            "")  URLS="http://$HP$TAIL https://$HP$TAIL" ;;
+            443) URLS="https://$HP$TAIL" ;;
+            *)   URLS="http://$HP$TAIL" ;;
+        esac
+    fi
+
+    rm -rf "$TEST_DIR"; mkdir -p "$TEST_DIR"
+    TEST_PX=""; for d in $LISTEN_IFS; do TEST_PX=$(ifip "$d"); [ -n "$TEST_PX" ] && break; done
+    pids=""
+    test_ping &
+    pids="$pids $!"
+    n=0
+    set -f
+    for u in $URLS; do
+        n=$((n+1))
+        (   # напрямую, затем через прокси: рукопожатия TLS по очереди, иначе роутер тормозит
+            test_http "$TEST_DIR/d$n" "$u" direct
+            if alive "$PX_PID" && [ -n "$TEST_PX" ]; then test_http "$TEST_DIR/p$n" "$u" proxy; fi
+        ) &
+        pids="$pids $!"
+    done
+    set +f
+    wait $pids
+
+    printf '%s\n' "wlan1 test $T — сеть: $(link_info | sed -n 's/^[[:space:]]*SSID: //p'), IP $TEST_SRC"
+    pr=$(cat "$TEST_DIR/ping.rc" 2>/dev/null); po=$(cat "$TEST_DIR/ping.out" 2>/dev/null)
+    RIP=$(printf '%s\n' "$po" | sed -n 's/^PING [^(]*(\([0-9.]*\)).*/\1/p' | head -n1)
+    if is_ipv4 "$HOST" || [ -z "$RIP" ]; then
+        printf '  цель:     %s\n' "$HOST"
+    else
+        printf '  цель:     %s -> %s (имя разрешено DNS роутера)\n' "$HOST" "$RIP"
+    fi
+    anyok=0
+    if [ "$pr" = 0 ]; then
+        anyok=1
+        rcv=$(printf '%s\n' "$po" | sed -n 's/.*, \([0-9]*\) \(packets \)\{0,1\}received.*/\1/p' | head -n1)
+        trn=$(printf '%s\n' "$po" | sed -n 's/^\([0-9]*\) packets transmitted.*/\1/p' | head -n1)
+        avg=$(printf '%s\n' "$po" | sed -n 's|.* = [0-9.]*/\([0-9.]*\)/[0-9.]*.*|\1|p' | head -n1)
+        pm="есть"
+        [ -n "$rcv" ] && pm="$pm, ответов $rcv из ${trn:-3}"
+        [ -n "$avg" ] && pm="$pm, среднее $avg мс"
+        echo "  ping:     $pm"
+    else
+        if printf '%s\n' "$po" | grep -qi 'bad address'; then pw="имя не разрешилось (DNS роутера)"
+        else pw="нет ответа (возможно, ICMP заблокирован)"; fi
+        echo "  ping:     не отвечает — $pw"
+    fi
+    n=0
+    set -f
+    for u in $URLS; do
+        n=$((n+1))
+        printf '  %s\n' "$u"
+        printf '    напрямую: %s\n' "$(fmt_http "$TEST_DIR/d$n")"
+        if [ -f "$TEST_DIR/p$n" ]; then printf '    прокси:   %s\n' "$(fmt_http "$TEST_DIR/p$n")"
+        else echo "    прокси:   не проверен (прокси не запущен)"; fi
+        grep -q '^0|' "$TEST_DIR/d$n" 2>/dev/null && anyok=1
+    done
+    set +f
+    [ $anyok = 1 ]
+}
+
+# ---- журнал подключений: строка на каждое connected / disconnected ----
+log_write() {   # $1=сеть $2=сигнал $3=внешний IP $4=connected|disconnected
+    { mkdir -p "$(dirname "$LOG_FILE")" && printf '%s - %s - %s - %s - %s\n' \
+        "$(date "+$LOG_DATE_FMT")" "$1" "$2" "$3" "$4" >> "$LOG_FILE"; } 2>/dev/null \
+        || logger -t wlan1-log "не могу записать в $LOG_FILE"
+}
+
+log_event() {   # connected <сеть> <сигнал> <внешний IP>  |  disconnected (берёт последние известные данные)
+    if [ "$1" = connected ]; then
+        lg_sig=${3:--}; lg_ext=${4:--}
+        printf '%s\n' "$lg_sig|$lg_ext|$2" > "$LOG_STATE"
+        log_write "$2" "$lg_sig" "$lg_ext" connected
+    else
+        [ -s "$LOG_STATE" ] || return 0   # отключение уже записано или подключения не было
+        lg_st=$(cat "$LOG_STATE"); rm -f "$LOG_STATE"
+        lg_sig=${lg_st%%|*}; lg_st=${lg_st#*|}; lg_ext=${lg_st%%|*}; lg_net=${lg_st#*|}
+        log_write "$lg_net" "$lg_sig" "$lg_ext" disconnected
+    fi
+}
+
+st_signal() {   # обновить последний известный сигнал (пока связь есть)
+    [ -s "$LOG_STATE" ] || return 0
+    lg_sig=$(link_info | sed -n 's/^[[:space:]]*signal: //p')
+    [ -n "$lg_sig" ] || return 0
+    lg_st=$(cat "$LOG_STATE")
+    printf '%s\n' "$lg_sig|${lg_st#*|}" > "$LOG_STATE"
+}
+
+ext_ip_lookup() {   # внешний IP через wlan1 (до трёх попыток) или "-"
+    el_n=0
+    while [ $el_n -lt 3 ]; do
+        el_src=$(ifip "$IF")
+        if [ -n "$el_src" ]; then
+            for el_u in http://1.1.1.1/cdn-cgi/trace http://api.ipify.org; do
+                el_r=$(curl -4 -s -m 6 --interface "$el_src" "$el_u" 2>/dev/null | sed -n 's/^ip=//p;/^[0-9][0-9.]*$/p' | head -n1)
+                if is_ipv4 "$el_r"; then echo "$el_r"; return 0; fi
+            done
+        fi
+        el_n=$((el_n+1)); sleep 3
+    done
+    echo "-"
+}
+
+watch_loop() {   # фон: ловит обрыв связи и возврат (когда скрипт сам не подключал/отключал)
+    lw_up=1
+    while :; do
+        sleep "$WATCH_SECS"
+        if ! alive "$WPA_PID"; then log_event disconnected; return; fi
+        if connected; then
+            if [ "$lw_up" = 0 ]; then
+                lw_up=1
+                lw_sig=$(link_info | sed -n 's/^[[:space:]]*signal: //p')
+                log_event connected "$(cat "$NETSSID_FILE" 2>/dev/null)" "$lw_sig" "$(ext_ip_lookup)"
+            else
+                st_signal
+            fi
+        elif [ "$lw_up" = 1 ]; then
+            lw_up=0
+            log_event disconnected
+        fi
+    done
+}
+
+cmd_off() {
+    killpid "$WATCH_PID"
+    connected && st_signal
+    log_event disconnected
+    session_end
+    killpid "$PX_PID"
+    killpid "$DHCP_PID"
+    killpid "$WPA_PID"
+    sleep 1
+    while ip rule del pref "$PREF" 2>/dev/null; do :; done
+    while ip rule del pref "$PREF_BAN" 2>/dev/null; do :; done
+    while ip rule del pref "$PREF_LAN" 2>/dev/null; do :; done
+    ip route flush table "$TBL" 2>/dev/null
+    ip -4 addr flush dev "$IF" 2>/dev/null
+    ip link set "$IF" down 2>/dev/null; iw dev "$IF" set bitrates 2>/dev/null
+    for d in $LISTEN_IFS; do sysctl -w net.ipv4.conf.$d.arp_ignore=0 >/dev/null 2>&1; done
+    rm -f "$PX_CFG" "$NET_FILE" "$DNS_FILE" "$NETPORT_FILE" "$NETSSID_FILE" "$EXTIP_FILE"
+    [ "$1" = quiet ] || echo "wlan1: OFF (отключён от сети, интерфейс опущен)"
+}
+
+cmd_on() {
+    NET="${1:-$(cat $DIR/.last 2>/dev/null)}"; NET="${NET:-$DEF_NET}"
+    CONF="$DIR/$NET.conf"
+    [ -f "$CONF" ] || { echo "нет профиля '$NET' (wlan1 list — список, wlan1 scan — добавить)"; exit 1; }
+    i=0; while [ ! -d "/sys/class/net/$IF" ] && [ $i -lt 20 ]; do [ $i = 0 ] && echo "жду адаптер (до 20 с)..."; sleep 1; i=$((i+1)); done
+    [ -d "/sys/class/net/$IF" ] || { echo "интерфейс $IF не найден (lsusb -t; dmesg | tail)"; exit 1; }
+    if alive "$WPA_PID" || alive "$DHCP_PID" || alive "$PX_PID"; then cmd_off quiet; fi
+
+    sysctl -w net.ipv6.conf.$IF.disable_ipv6=1 net.ipv4.conf.$IF.arp_ignore=1 \
+        net.ipv4.conf.$IF.arp_announce=2 net.ipv4.conf.$IF.rp_filter=2 >/dev/null 2>&1
+    for d in $LISTEN_IFS; do sysctl -w net.ipv4.conf.$d.arp_ignore=1 >/dev/null 2>&1; done
+    ip rule add pref "$PREF_BAN" uidrange "$PX_UID-$PX_UID" prohibit 2>/dev/null
+
+    session_begin "$NET"
+    apply_identity "$NET"
+    ip link set "$IF" up || { echo "не удалось поднять $IF"; cmd_off quiet; exit 1; }
+    B_OK=$(logread | grep -c "$IF: CTRL-EVENT-CONNECTED")
+    B_BAD=$(logread | grep -cE "$IF: .*(WRONG_KEY|4-Way Handshake failed|auth-failed)")
+    wpa_supplicant -B -s -i "$IF" -D nl80211 -c "$CONF" -P "$WPA_PID" >/dev/null 2>&1 \
+        || { echo "wpa_supplicant не запустился"; cmd_off quiet; exit 1; }
+    echo "подключаюсь к $NET..."
+    i=0; OK=0
+    while [ $i -lt 25 ]; do
+        [ "$(logread | grep -c "$IF: CTRL-EVENT-CONNECTED")" -gt "$B_OK" ] && { OK=1; break; }
+        [ "$(logread | grep -cE "$IF: .*(WRONG_KEY|4-Way Handshake failed|auth-failed)")" -gt "$B_BAD" ] \
+            && { wlog "FAIL  неверный пароль"; echo "неверный пароль (или точка отвергла ключ)"; cmd_off quiet; exit 1; }
+        sleep 1; i=$((i+1))
+    done
+    [ $OK = 1 ] || { wlog "FAIL  точка не ответила"; echo "не подключился (сигнал? SSID?). Смотри: logread | grep wpa_supplicant | tail"; cmd_off quiet; exit 1; }
+    DRV=$(basename "$(readlink /sys/class/net/$IF/device/driver 2>/dev/null)")
+    R="$RATES"; [ "$DRV" = rtl8187 ] && R="$RATES_RTL8187"
+    if [ -n "$R" ]; then iw dev "$IF" set bitrates legacy-2.4 $R 2>/dev/null || echo "(не удалось ограничить скорости)"; else iw dev "$IF" set bitrates 2>/dev/null; fi
+
+    session_connected
+    udhcpc -i "$IF" -s /usr/lib/wlan1-dhcp.sh -p "$DHCP_PID" -t 10 -T 4 -A 2 -R -x "hostname:$HN" -V "$VEND" >$RUN/wlan1-dhcp.log 2>&1 &
+    UP_IP=""; i=0
+    while [ $i -lt 40 ]; do UP_IP=$(ifip "$IF"); if [ -n "$UP_IP" ] && ip route show table "$TBL" 2>/dev/null | grep -q '^default'; then break; fi; sleep 1; i=$((i+1)); done
+    [ -n "$UP_IP" ] || { wlog "FAIL  DHCP не выдал адрес"; echo "DHCP не выдал адрес (лог: $RUN/wlan1-dhcp.log)"; cmd_off quiet; exit 1; }
+
+    for d in $LISTEN_IFS; do
+        if [ "$(ifip "$d")" = "$UP_IP" ]; then
+            echo "адрес $UP_IP от сети совпал с адресом $d — конфликт, отключаюсь"; cmd_off quiet; exit 1
+        fi
+    done
+    ip route show table "$TBL" 2>/dev/null | grep -q '^default' || { wlog "FAIL  DHCP не дал шлюз"; echo "DHCP не дал шлюз"; cmd_off quiet; exit 1; }
+    for d in $LISTEN_IFS; do A=$(ifip "$d"); [ -n "$A" ] && ip rule add pref "$PREF_LAN" from "$A" lookup main; done
+    session_ready "$NET"
+    NSSID=$(profile_ssid "$CONF")
+    printf '%s\n' "$NSSID" > "$NETSSID_FILE"
+    assign_net_port "$NSSID"
+
+    {
+        seen=""; for d in $DNS_MAIN $(cat "$DNS_FILE" 2>/dev/null); do case " $seen " in *" $d "*) continue;; esac; seen="$seen $d"; echo "nserver $d"; done
+        echo "nscache 4096"
+        echo "auth iponly"
+        echo "allow * $ALLOW"
+        echo "setgid $PX_UID"
+        echo "setuid $PX_UID"
+        for d in $LISTEN_IFS; do
+            A=$(ifip "$d"); [ -n "$A" ] || continue
+            echo "socks -4 -p$SOCKS_PORT -i$A -e$UP_IP"
+            echo "proxy -4 -p$HTTP_PORT -i$A -e$UP_IP"
+            [ -n "$NPORT" ] && echo "$NSVC -4 -p$NPORT -i$A -e$UP_IP"
+        done
+    } > "$PX_CFG"
+    3proxy "$PX_CFG" >$RUN/wlan1-3proxy.log 2>&1 &
+    echo $! > "$PX_PID"
+    if [ -n "$NPORT" ]; then echo "$NKIND :$NPORT ($NSSID)" > "$NETPORT_FILE"; else rm -f "$NETPORT_FILE"; fi
+    echo "$NET" > "$NET_FILE"; echo "$NET" > "$DIR/.last"
+    sleep 1
+    alive "$PX_PID" || echo "ВНИМАНИЕ: 3proxy не запустился (лог: $RUN/wlan1-3proxy.log)"
+    rm -f "$EXTIP_FILE"
+    cmd_status
+    log_event connected "$NSSID" "$(link_info | sed -n 's/^[[:space:]]*signal: //p')" "$(cat "$EXTIP_FILE" 2>/dev/null)"
+    watch_loop >/dev/null 2>&1 </dev/null &
+    echo $! > "$WATCH_PID"
+}
+
+# ---- проверка интернета через wlan1: все пробы идут параллельно, чтобы не ждать таймауты по очереди ----
+CHK_DIR=/tmp/wlan1-chk
+CHK_T=8   # таймаут HTTP-проб, с
+
+is_ipv4() { echo "$1" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; }
+
+net_report() {   # $1 = IP на wlan1; печатает строки "интернет" и "google.com"
+    ck_src=$1
+    rm -rf "$CHK_DIR"; mkdir -p "$CHK_DIR"
+    ck_px=""; for ck_d in $LISTEN_IFS; do ck_px=$(ifip "$ck_d"); [ -n "$ck_px" ] && break; done
+    ck_pids=""
+    # 1) внешний IP: Cloudflare по IP-адресу (DNS не нужен)
+    ( curl -4 -s -m "$CHK_T" --interface "$ck_src" http://1.1.1.1/cdn-cgi/trace 2>/dev/null \
+        | sed -n 's/^ip=//p' | head -n1 > "$CHK_DIR/cf" ) &
+    ck_pids="$ck_pids $!"
+    # 2) внешний IP: запасной сервис по имени
+    ( curl -4 -s -m "$CHK_T" --interface "$ck_src" http://api.ipify.org 2>/dev/null \
+        | head -c 64 > "$CHK_DIR/ipify" ) &
+    ck_pids="$ck_pids $!"
+    # 3) ping
+    ( if ping -c 2 -W 3 -I "$ck_src" 9.9.9.9 >/dev/null 2>&1 \
+         || ping -c 2 -W 3 -I "$ck_src" 8.8.8.8 >/dev/null 2>&1; then echo ok > "$CHK_DIR/ping"; fi ) &
+    ck_pids="$ck_pids $!"
+    # 4) google.com ЧЕРЕЗ ПРОКСИ: имя резолвит сам 3proxy (заодно проверка DNS прокси)
+    if alive "$PX_PID" && [ -n "$ck_px" ]; then
+        ( curl -4 -s -m "$((CHK_T+4))" -o /dev/null -w '%{http_code}' \
+            --socks5-hostname "$ck_px:$SOCKS_PORT" http://www.google.com/generate_204 \
+            > "$CHK_DIR/g" 2>/dev/null; echo $? > "$CHK_DIR/g.rc" ) &
+        ck_pids="$ck_pids $!"
+    fi
+    wait $ck_pids
+
+    ck_ext=""
+    for ck_c in "$(cat "$CHK_DIR/cf" 2>/dev/null)" "$(cat "$CHK_DIR/ipify" 2>/dev/null | tr -d ' \r\n')"; do
+        if is_ipv4 "$ck_c"; then ck_ext=$ck_c; break; fi
+    done
+    ck_g=$(cat "$CHK_DIR/g" 2>/dev/null); ck_rc=$(cat "$CHK_DIR/g.rc" 2>/dev/null)
+    printf '%s\n' "$ck_ext" > "$EXTIP_FILE"
+
+    if [ -n "$ck_ext" ]; then
+        echo "  интернет: есть, IP - $ck_ext"
+    elif [ "$ck_g" = 204 ]; then
+        echo "  интернет: есть, IP - не определён (сервисы определения IP не ответили)"
+    elif [ -f "$CHK_DIR/ping" ]; then
+        echo "  интернет: ping проходит, а HTTP нет (портал авторизации / блокировка?)"
+    else
+        echo "  интернет: НЕТ (баланс/тариф/портал; либо сеть режет и ICMP, и HTTP)"
+    fi
+    command -v curl >/dev/null 2>&1 || echo "  (curl не установлен: opkg install curl — без него HTTP-проверки не работают)"
+
+    if [ -z "$ck_px" ] || ! alive "$PX_PID"; then
+        echo "  google.com - не проверен (прокси не запущен)"
+    elif [ "$ck_g" = 204 ]; then
+        echo "  google.com - доступен"
+    else
+        case "$ck_rc" in
+            0)   ck_why="HTTP $ck_g — подмена/портал?" ;;
+            7)   ck_why="нет соединения с прокси или через него" ;;
+            28)  ck_why="таймаут" ;;
+            97)  ck_why="прокси не смог открыть соединение: DNS или блокировка" ;;
+            127) ck_why="curl не установлен" ;;
+            *)   ck_why="curl rc=$ck_rc" ;;
+        esac
+        echo "  google.com - не доступен ($ck_why)"
+    fi
+}
+
+cmd_status() {
+    if ! alive "$WPA_PID"; then
+        echo "wlan1: OFF"
+        [ -d "/sys/class/net/$IF" ] || echo "(интерфейс $IF не найден — адаптер не определился)"
+        return
+    fi
+    if connected; then
+        echo "wlan1: ON, подключено"
+        echo "  сеть:     $(link_info | sed -n 's/^[[:space:]]*SSID: //p') (профиль $(cat $NET_FILE 2>/dev/null))"
+        echo "  сигнал:   $(link_info | sed -n 's/^[[:space:]]*signal: //p')"
+        echo "  скорость: $(link_info | sed -n 's/^[[:space:]]*tx bitrate: //p')"
+        echo "  MAC:      $(cat /sys/class/net/$IF/address)  имя в DHCP: $(cat /var/run/wlan1.hostname 2>/dev/null)"
+        echo "  доверие:  $(trust_state_text)"
+        echo "  IP:       $(ip -4 -o addr show dev $IF | awk '{print $4}')  шлюз: $(ip route show table $TBL 2>/dev/null | awk '/^default/{print $3}')"
+        echo "  DNS:      прокси: $(grep "^nserver" "$PX_CFG" 2>/dev/null | cut -d" " -f2 | xargs echo)  (от сети: $(cat $DNS_FILE 2>/dev/null))"
+        if [ "$1" != quick ] && [ -n "$(ifip $IF)" ]; then
+            net_report "$(ifip "$IF")"
+        fi
+    else
+        echo "wlan1: ON, но не подключено (ищу сеть)"
+    fi
+    if alive "$PX_PID"; then
+        echo "  прокси:   работает, SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT"
+        if [ -s "$NETPORT_FILE" ]; then
+            echo "  прокси сети: $(cat "$NETPORT_FILE")"
+        else
+            echo "  прокси сети: не запущен (причина — в выводе wlan1 on; после обновления скрипта нужен wlan1 on)"
+        fi
+    else
+        echo "  прокси:   не запущен"
+    fi
+}
+
+write_profile() {   # имя  ssid_hex  пароль  [hidden=1]
+    mkdir -p "$DIR"; chmod 700 "$DIR"
+    umask 077
+    {
+        echo "network={"
+        echo "    ssid=$2"
+        [ "$4" = 1 ] && echo "    scan_ssid=1"
+        if [ -n "$3" ]; then
+            if [ ${#3} -eq 64 ]; then printf '    psk=%s\n' "$3"; else printf '    psk="%s"\n' "$3"; fi
+            echo "    key_mgmt=WPA-PSK"
+        else
+            echo "    key_mgmt=NONE"
+        fi
+        echo "}"
+    } > "$DIR/$1.conf"
+    chmod 600 "$DIR/$1.conf"
+    net_status_init "$1"
+}
+
+ask_pass() {
+    printf 'Пароль (виден при вводе, можно вставить; пусто = открытая сеть): '; read -r PASS
+    if [ -n "$PASS" ] && [ ${#PASS} -ne 64 ] && { [ ${#PASS} -lt 8 ] || [ ${#PASS} -gt 63 ]; }; then
+        echo "пароль WPA: 8-63 символа (или 64 hex)"; return 1
+    fi
+    return 0
+}
+
+ask_connect() {
+    printf 'Подключиться сейчас? [Y/n] '; read -r a
+    case "$a" in n|N) echo "потом: wlan1 $1" ;; *) cmd_on "$1" ;; esac
+}
+
+saved_profile() {   # $1 = hex SSID, $2 = текст SSID -> имя профиля
+    for f in "$DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        s=$(sed -n 's/^[[:space:]]*ssid=//p' "$f" | head -n1)
+        case "$s" in
+            \"*\") t=${s#\"}; t=${t%\"}; [ "$t" = "$2" ] && { basename "$f" .conf; return; } ;;
+            *)     [ "$s" = "$1" ] && { basename "$f" .conf; return; } ;;
+        esac
+    done
+}
+
+SCAN_SECS=10
+SAVED_SSIDS=/tmp/wlan1-saved.ssids
+SAVED_ALL=/tmp/wlan1-saved.all
+
+phy_of() { basename "$(readlink /sys/class/net/$IF/phy80211 2>/dev/null)"; }
+
+
+profile_hex() {    # файл профиля -> SSID в hex (для сравнения со сканом)
+    s=$(sed -n 's/^[[:space:]]*ssid=//p' "$1" | head -n1)
+    case "$s" in
+        \"*\") s=${s#\"}; s=${s%\"}
+               printf '%s' "$s" | awk 'BEGIN{for(i=32;i<127;i++)o[sprintf("%c",i)]=i} {for(j=1;j<=length($0);j++)printf "%02x", o[substr($0,j,1)]}' ;;
+        *)     echo "$s" | tr 'A-F' 'a-f' ;;
+    esac
+}
+
+saved_ssids_file() {
+    : > "$SAVED_SSIDS"
+    for f in "$DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        profile_ssid "$f" >> "$SAVED_SSIDS"; echo >> "$SAVED_SSIDS"
+    done
+}
+
+probe_saved() {    # направленные запросы с именами сохранённых сетей, пачками по max SSID
+    MAXS=$(iw phy "$(phy_of)" info 2>/dev/null | awk '/max # scan SSIDs/{print $5}')
+    [ "${MAXS:-0}" -ge 1 ] 2>/dev/null || MAXS=1
+    set --
+    while IFS= read -r s; do
+        [ -n "$s" ] || continue
+        set -- "$@" "$s"
+        if [ "$#" -ge "$MAXS" ]; then iw dev "$IF" scan ssid "$@" >> "$SCAN_RAW" 2>/dev/null; set --; fi
+    done < "$SAVED_SSIDS"
+    [ "$#" -gt 0 ] && iw dev "$IF" scan ssid "$@" >> "$SCAN_RAW" 2>/dev/null
+    return 0
+}
+
+scan_passes() {    # $1 = секунд, $2 = probe -> ещё и направленные запросы
+    T=${1:-$SCAN_SECS}; : > "$SCAN_RAW"
+    t0=$(date +%s); first=1
+    while :; do
+        if [ $first = 1 ]; then
+            iw dev "$IF" scan flush >> "$SCAN_RAW" 2>/dev/null || iw dev "$IF" scan >> "$SCAN_RAW" 2>/dev/null
+            first=0
+        else
+            iw dev "$IF" scan >> "$SCAN_RAW" 2>/dev/null || sleep 1
+        fi
+        [ "$2" = probe ] && probe_saved
+        printf '.'
+        [ $(( $(date +%s) - t0 )) -ge "$T" ] && break
+    done
+}
+
+parse_scan() {
+    awk '
+    BEGIN { for (i = 32; i < 127; i++) ord[sprintf("%c", i)] = i }
+    function hexs(s,   out, i, c) {
+        out = ""; i = 1
+        while (i <= length(s)) {
+            if (substr(s, i, 2) == "\\x" && substr(s, i + 2, 2) ~ /^[0-9a-fA-F][0-9a-fA-F]$/) {
+                out = out tolower(substr(s, i + 2, 2)); i += 4
+            } else { c = substr(s, i, 1); out = out sprintf("%02x", ord[c]); i++ }
+        }
+        return out
+    }
+    function flush(   sec, w, ch) {
+        if (bss != "" && ssid != "" && ssid !~ /^(\\x00)+$/) {
+            if (eap) sec = "EAP"
+            else if (rsn || wpa) { if (sae && !psk) sec = "WPA3"; else if (rsn) sec = "WPA2"; else sec = "WPA" }
+            else if (priv) sec = "WEP"
+            else sec = "open"
+            w = w40 ? 40 : 20
+            ch = (freq == 2484) ? 14 : int((freq - 2407) / 5)
+            print sig "|" ssid "|" ch "|" w "|" sec "|" hexs(ssid)
+        }
+        bss = ""; ssid = ""; freq = 0; sig = -100
+        rsn = 0; wpa = 0; psk = 0; sae = 0; eap = 0; priv = 0; w40 = 0; sect = ""
+    }
+    /^BSS / { flush(); bss = $2 }
+    /^\t[^\t ]/ { sect = "" }
+    /^\tRSN:/ { sect = "RSN"; rsn = 1 }
+    /^\tWPA:/ { sect = "WPA"; wpa = 1 }
+    /^\tfreq:/ { freq = int($2) }
+    /^\tsignal:/ { sig = int($2) }
+    /^\tSSID: / { ssid = substr($0, index($0, "SSID: ") + 6) }
+    /^\tcapability:/ { if (index($0, "Privacy")) priv = 1 }
+    /Authentication suites:/ { if (sect != "") { if (index($0, "PSK")) psk = 1; if (index($0, "SAE")) sae = 1; if (index($0, "802.1X")) eap = 1 } }
+    /secondary channel offset:/ { if (!index($0, "no secondary")) w40 = 1 }
+    END { flush() }
+    ' "$SCAN_RAW" | sort_sig | awk -F'|' '!seen[$6]++' | awk '{print NR "|" $0}' > "$SCAN_LIST"
+}
+
+ssid_show() {   # hex SSID -> текст для вывода, управляющие символы отбрасываются
+    printf "$(echo "$1" | awk '{h="0123456789abcdef"; s=tolower($0); for(i=1;i<length(s);i+=2){v=(index(h,substr(s,i,1))-1)*16+index(h,substr(s,i+1,1))-1; if (v>=32 && v!=127) printf "\\%03o", v}}')"
+}
+
+profile_ssid() {   # файл профиля -> текст SSID
+    s=$(sed -n 's/^[[:space:]]*ssid=//p' "$1" | head -n1)
+    case "$s" in
+        \"*\") s=${s#\"}; s=${s%\"}; printf '%s' "$s" ;;
+        *)     ssid_show "$s" ;;
+    esac
+}
+
+usage() {
+cat <<HELP
+wlan1 $VERSION — использование: wlan1 <команда>
+
+подключение
+  on                  подключиться к сети по умолчанию ($DEF_NET или последняя) и запустить прокси
+  on <сеть>           подключиться к сохранённой сети <сеть> и запустить прокси
+  <сеть>              то же, что on <сеть> (кроме имён, совпадающих с командами)
+  off                 остановить прокси, отключиться от сети, опустить адаптер
+  status              состояние (без команды — то же); что именно показывает — ниже
+  menu                меню: выбор сохранённой сети по номеру
+
+что показывает status
+  сеть, сигнал, скорость, MAC и имя в DHCP, доверие, IP и шлюз, DNS (прокси и от сети), далее:
+  интернет: есть, IP - <внешний IP>
+                      внешний IP — под которым вас видят из интернета через wlan1.
+                      Пробы идут параллельно (таймаут $CHK_T с): HTTP к 1.1.1.1 (оттуда же IP),
+                      запасной api.ipify.org, ping 9.9.9.9 / 8.8.8.8, google через прокси.
+                      «есть» — если ответила хотя бы одна проба;
+                      «ping проходит, а HTTP нет» — обычно портал авторизации или блокировка;
+                      «НЕТ» — не ответило ничего (баланс, тариф, портал, фильтрация)
+  google.com - доступен / не доступен
+                      запрос http://www.google.com/generate_204 ЧЕРЕЗ прокси wlan1 (SOCKS5, имя
+                      разрешает прокси): заодно проверяет DNS прокси; причина — в скобках
+  прокси:             постоянные порты SOCKS5 :$SOCKS_PORT и HTTP :$HTTP_PORT
+  прокси сети:        порт этой сети из списка портов (см. ниже)
+  (в меню статус выводится без сетевых проверок — чтобы меню не тормозило)
+
+проверка адреса
+  test [IP|домен|URL] проверить доступность адреса ЧЕРЕЗ wlan1: ping и HTTP/HTTPS.
+                      Без адреса — быстрый чек $TEST_DEFAULT.
+                      URL — проверяется указанная схема; IP или домен без схемы — http:// и https://.
+                      Каждый адрес — напрямую через интерфейс и через прокси wlan1 (там имя
+                      разрешает прокси). Любой HTTP-ответ (даже 403/404) значит «доступен».
+                      Работает только при подключённом wlan1, иначе пишет, чего не хватает:
+                      нет интерфейса / wlan1 выключен / нет подключения / нет IP / нет шлюза.
+                      Код возврата 0, если ответил ping или любой прямой HTTP-запрос.
+                      Примеры: wlan1 test 8.8.8.8   wlan1 test example.com   wlan1 test https://example.com/path
+
+поиск сетей
+  scan [сек]          сканировать эфир (по умолчанию $SCAN_SECS с), выбрать сеть по номеру,
+                      ввести пароль и сохранить; чем больше секунд, тем больше сетей
+  saved               список сохранённых сетей
+  saved scan [сек]    найти, какие из сохранённых сетей доступны сейчас (по умолчанию $SCAN_SECS с);
+                      шлёт направленные запросы с именами сетей, будит скрытые и редкие точки
+
+управление сетями
+  add <сеть>          добавить сеть вручную (в том числе скрытую)
+  del <сеть>          удалить сохранённую сеть
+  list                краткий список профилей (звёздочка — активная)
+
+прокси
+  SOCKS5 :$SOCKS_PORT и HTTP :$HTTP_PORT слушают на интерфейсах: $LISTEN_IFS; клиентам из $ALLOW.
+  Выход в сеть — только через wlan1 (-e <IP wlan1>, правила ip rule по uid $PX_UID).
+  DNS резолвит сам прокси (3proxy: $DNS_MAIN + DNS сети, кэш), через wlan1 — если клиент передаёт
+  ИМЯ: HTTP-прокси — всегда; SOCKS5 — только в режиме socks5h («Proxy DNS / резолвить на стороне
+  прокси»). Если клиент резолвит имя сам, его DNS идёт мимо wlan1 (через DNS роутера).
+
+порт прокси по сети
+  Дополнительный прокси ($NET_PROXY_TYPE), порт которого зависит от сети (SSID). Список портов:
+  $PORTS_FILE
+  Строка «SSID - порт», пример: My-Smartphone - 20801 (разделитель — последний « - » в строке;
+  строки с # и пустые игнорируются; допустимы CRLF).
+  При подключении порт берётся из списка (можно править вручную, читается при каждом on).
+  Новой сети присваивается порт «последний в списке + 1» (если список пуст — $PORT_BASE),
+  и она дописывается в файл. Папка и файл с закомментированными примерами создаются автоматически.
+  Прокси сети не запускается, если порт некорректен (нужно 1024-65535, не $SOCKS_PORT/$HTTP_PORT)
+  или занят другой программой — причина выводится при on. Тип: NET_PROXY_TYPE=socks|http в скрипте.
+
+журнал подключений
+  $LOG_FILE
+  Строка на каждое подключение и отключение (в т.ч. обрыв связи и возврат — их ловит фоновый
+  наблюдатель, он проверяет связь каждые $WATCH_SECS с и работает, пока wlan1 включён):
+    ГГГГ.ДД.ММ чч-мм-сс - сеть - сигнал - внешний IP - connected | disconnected
+  При disconnected сигнал и внешний IP — последние известные; «-», если IP определить не удалось.
+  Формат даты — переменная LOG_DATE_FMT в начале скрипта. Папка и файл создаются автоматически.
+
+установка
+  --install           установить скрипт в /usr/bin/wlan1 (chmod +x); повторный запуск обновляет
+
+прочее
+  version             версия скрипта (также --version, -V)
+  help, -h, --help    эта справка
+
+файлы
+  /usr/bin/wlan1             установленный скрипт (--install)
+  /etc/wlan1/<сеть>.conf     профили (имя сети и пароль, права 600)
+  /etc/wlan1/hostnames.txt   случайные имена устройства для DHCP
+  /etc/wlan1/trusted         профили, для которых MAC и имя остаются настоящими
+  $PORTS_FILE   порты прокси по сетям
+  $LOG_FILE   журнал подключений
+HELP
+}
+
+cmd_scan() {
+    [ -d "/sys/class/net/$IF" ] || { echo "интерфейс $IF не найден"; exit 1; }
+    T="${1:-$SCAN_SECS}"
+    case "$T" in ''|*[!0-9]*) echo "использование: wlan1 scan [секунд]"; exit 1;; esac
+    WAS_DOWN=0
+    if ! ip link show "$IF" | grep -q '[<,]UP[,>]'; then
+        WAS_DOWN=1; command -v mac_scan >/dev/null 2>&1 && mac_scan
+        ip link set "$IF" up; sleep 1
+    fi
+    printf 'сканирую эфир ~%s с ' "$T"
+    scan_passes "$T"
+    echo
+    [ $WAS_DOWN = 1 ] && ip link set "$IF" down
+    [ -s "$SCAN_RAW" ] || { echo "скан ничего не вернул"; exit 1; }
+    parse_scan
+    [ -s "$SCAN_LIST" ] || { echo "сетей не найдено"; exit 1; }
+
+    echo
+    curp=$(cur_profile); curhex=""; [ -n "$curp" ] && curhex=$(profile_hex "$DIR/$curp.conf")
+    printf ' %2s  %-28s %4s  %3s  %3s  %s\n' "#" "SSID" "dBm" "ch" "MHz" "security"
+    while IFS='|' read -r n sig ssid ch w sec hex; do
+        note=""; case "$sec" in WPA3|EAP|WEP) note="  (не поддерживается)";; esac
+        if [ -n "$(saved_profile "$hex" "$ssid")" ]; then note="$note  [сохранена]"; fi
+        mark=" "; [ -n "$curhex" ] && [ "$hex" = "$curhex" ] && mark="*"
+        printf '%s%2s  %-28s %4s  %3s  %3s  %s%s\n' "$mark" "$n" "$(ssid_show "$hex")" "$sig" "$ch" "$w" "$sec" "$note"
+    done < "$SCAN_LIST"
+    echo "(MHz — ширина канала самой точки; ещё: wlan1 scan 20 — дольше и тщательнее)"
+    echo
+    printf 'Номер сети (Enter — отмена): '; read -r N
+    [ -n "$N" ] || exit 0
+    LINE=$(awk -F'|' -v n="$N" '$1 == n' "$SCAN_LIST")
+    [ -n "$LINE" ] || { echo "нет такого номера"; exit 1; }
+    SSID=$(echo "$LINE" | cut -d'|' -f3)
+    SEC=$(echo "$LINE" | cut -d'|' -f6)
+    HEX=$(echo "$LINE" | cut -d'|' -f7)
+    case "$SEC" in WPA3|EAP|WEP) echo "защита $SEC не поддерживается адаптером/wpad-mini"; exit 1 ;; esac
+    P=$(saved_profile "$HEX" "$SSID")
+    if [ -n "$P" ]; then
+        echo "сеть уже сохранена (профиль $P), пароль не нужен"
+        printf 'Пароль изменился? [y/N] '; read -r ch
+        case "$ch" in y|Y) ;; *) cmd_on "$P"; exit 0 ;; esac
+    fi
+    PASS=""
+    if [ "$SEC" != open ]; then
+        ask_pass || exit 1
+        [ -n "$PASS" ] || { echo "для защищённой сети нужен пароль"; exit 1; }
+    fi
+    DEF=$(safename "$(ssid_show "$HEX")")
+    case "$DEF" in *[A-Za-z0-9]*) ;; *) DEF="net-$(echo "$HEX" | cut -c1-6)" ;; esac
+    printf 'Имя профиля [%s]: ' "$DEF"; read -r NAME
+    NAME=$(safename "${NAME:-$DEF}")
+    [ -f "$DIR/$NAME.conf" ] && echo "профиль $NAME уже есть — перезаписываю"
+    write_profile "$NAME" "$HEX" "$PASS"
+    echo "сохранено: $DIR/$NAME.conf"
+    ask_connect "$NAME"
+}
+
+cmd_saved() {
+    n=0
+    printf '%2s  %-16s %-26s %-6s %-8s %s\n' "#" "profile" "SSID" "sec" "hidden" "trusted"
+    for f in "$DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        n=$((n+1)); name=$(basename "$f" .conf); ss=$(profile_ssid "$f")
+        if grep -q 'key_mgmt=NONE' "$f"; then sc=open; else sc=WPA; fi
+        if grep -q 'scan_ssid=1' "$f"; then hid=yes; else hid=-; fi
+        trs=-; command -v is_trusted >/dev/null 2>&1 && is_trusted "$name" && trs=yes
+        printf '%2s  %-16s %-26s %-6s %-8s %s\n' "$n" "$name" "$ss" "$sc" "$hid" "$trs"
+    done
+    [ $n -gt 0 ] || echo "сохранённых сетей нет (wlan1 scan или wlan1 add <имя>)"
+}
+
+cmd_saved_scan() {
+    [ -d "/sys/class/net/$IF" ] || { echo "интерфейс $IF не найден"; exit 1; }
+    T="${1:-$SCAN_SECS}"
+    case "$T" in ''|*[!0-9]*) echo "использование: wlan1 saved scan [секунд]"; exit 1;; esac
+    ls "$DIR"/*.conf >/dev/null 2>&1 || { echo "сохранённых сетей нет"; exit 1; }
+    saved_ssids_file
+    WAS_DOWN=0
+    if ! ip link show "$IF" | grep -q '[<,]UP[,>]'; then
+        WAS_DOWN=1; command -v mac_scan >/dev/null 2>&1 && mac_scan
+        ip link set "$IF" up; sleep 1
+    fi
+    printf 'ищу сохранённые сети ~%s с (с направленными запросами) ' "$T"
+    scan_passes "$T" probe
+    echo
+    [ $WAS_DOWN = 1 ] && ip link set "$IF" down
+    parse_scan
+    : > /tmp/wlan1-saved.found; : > /tmp/wlan1-saved.miss
+    for f in "$DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        name=$(basename "$f" .conf); hex=$(profile_hex "$f"); ss=$(profile_ssid "$f")
+        L=$(awk -F'|' -v h="$hex" '$7 == h {print; exit}' "$SCAN_LIST" 2>/dev/null)
+        if [ -n "$L" ]; then
+            echo "$(echo "$L" | cut -d'|' -f2)|$name|$ss|$(echo "$L" | cut -d'|' -f4)|$(echo "$L" | cut -d'|' -f6)" >> /tmp/wlan1-saved.found
+        else
+            echo "-|$name|$ss|-|-" >> /tmp/wlan1-saved.miss
+        fi
+    done
+    sort_sig < /tmp/wlan1-saved.found > "$SAVED_ALL"
+    cat /tmp/wlan1-saved.miss >> "$SAVED_ALL"
+    echo
+    curp=$(cur_profile)
+    printf ' %2s  %-16s %-26s %5s  %3s  %s\n' "#" "profile" "SSID" "dBm" "ch" "status"
+    i=0
+    while IFS='|' read -r sig name ss ch sec; do
+        i=$((i+1))
+        if [ "$sig" = "-" ]; then st="не найдена"; else st="доступна ($sec)"; fi
+        mark=" "; [ "$name" = "$curp" ] && mark="*"
+        printf '%s%2s  %-16s %-26s %5s  %3s  %s\n' "$mark" "$i" "$name" "$ss" "$sig" "$ch" "$st"
+    done < "$SAVED_ALL"
+    echo
+    printf 'Номер для подключения (Enter — выход): '; read -r N
+    [ -n "$N" ] || exit 0
+    name=$(awk -F'|' -v n="$N" 'NR == n {print $2}' "$SAVED_ALL")
+    [ -n "$name" ] || { echo "нет такого номера"; exit 1; }
+    cmd_on "$name"
+}
+
+cmd_add() {   # ручное добавление (в т.ч. скрытая сеть)
+    NET="$1"; [ -n "$NET" ] || { echo "использование: wlan1 add <имя>"; exit 1; }
+    NET=$(safename "$NET")
+    printf 'SSID [%s]: ' "$NET"; read -r SSID; SSID="${SSID:-$NET}"
+    printf 'Скрытая сеть? [y/N] '; read -r h; HID=0; case "$h" in y|Y) HID=1;; esac
+    ask_pass || exit 1
+    case "$SSID" in *\"*|*\\*) echo "кавычки и обратный слэш в SSID не поддерживаются"; exit 1;; esac
+    write_profile "$NET" "\"$SSID\"" "$PASS" "$HID"
+    echo "сохранено: $DIR/$NET.conf"
+    ask_connect "$NET"
+}
+
+cmd_del() {
+    [ -f "$DIR/$1.conf" ] || { echo "нет профиля $1"; exit 1; }
+    rm -f "$DIR/$1.conf" && echo "удалён: $1"
+}
+
+cmd_list() {
+    cur=$(cat $NET_FILE 2>/dev/null)
+    for f in "$DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        n=$(basename "$f" .conf)
+        if [ "$n" = "$cur" ] && alive "$WPA_PID"; then echo "* $n (активен)"; else echo "  $n"; fi
+    done
+}
+
+cmd_menu() {
+    while :; do
+        echo
+        cmd_status quick | head -n 1
+        i=0; : > /tmp/wlan1-menu.list
+        for f in "$DIR"/*.conf; do
+            [ -f "$f" ] || continue
+            i=$((i+1)); echo "$i|$(basename "$f" .conf)" >> /tmp/wlan1-menu.list
+        done
+        echo "Сохранённые сети:"
+        while IFS='|' read -r n name; do echo "  $n) $name"; done < /tmp/wlan1-menu.list
+        echo "  s) найти новую сеть    0) отключить    q) выход"
+        printf 'Выбор: '; read -r c
+        case "$c" in
+            q|"") return ;;
+            0) cmd_off ;;
+            s) cmd_scan ;;
+            *) name=$(awk -F'|' -v n="$c" '$1==n{print $2}' /tmp/wlan1-menu.list)
+               if [ -n "$name" ]; then cmd_on "$name"; else echo "нет такого пункта"; fi ;;
+        esac
+    done
+}
+
+[ -f /usr/lib/wlan1-lib.sh ] && . /usr/lib/wlan1-lib.sh
+case "$1" in
+    on)        shift; cmd_on "$@" ;;
+    off)       cmd_off ;;
+    status|"") cmd_status ;;
+    scan)      shift; cmd_scan "$@" ;;
+    add)       shift; cmd_add "$@" ;;
+    del)       shift; cmd_del "$@" ;;
+    list)      cmd_list ;;
+    test)      shift; cmd_test "$@" ;;
+    trust)     shift; cmd_trust yes "$@" ;;
+    untrust)   shift; cmd_trust no "$@" ;;
+    trust-reapply) cmd_trust_reapply ;;
+    trust-init)    cmd_trust_init ;;
+    log)       shift; cmd_log "$@" ;;
+    reset)     cmd_reset ;;
+    help|-h|--help) usage ;;
+    saved)     shift; if [ "$1" = scan ]; then shift; cmd_saved_scan "$@"; else cmd_saved; fi ;;
+    menu)      cmd_menu ;;
+    version|--version|-V) echo "wlan1 $VERSION" ;;
+    --install) cmd_install ;;
+    *)         if [ -f "$DIR/$1.conf" ]; then cmd_on "$1"
+               else usage; exit 1; fi ;;
+esac
