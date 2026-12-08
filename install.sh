@@ -50,7 +50,7 @@ if [ -z "$SRC" ]; then
     mkdir -p "$TMP/lib" "$TMP/examples" || exit 1
     echo "загружаю файлы ($REF) с GitHub..."
     fetch "$REPO_RAW/$REF/wlan1" "$TMP/wlan1" || { echo "не удалось скачать wlan1 (нет сети/HTTPS?)"; rm -rf "$TMP"; exit 1; }
-    for f in lib/wlan1-lib.sh lib/wlan1-dhcp.sh examples/hostnames.txt; do
+    for f in lib/wlan1-lib.sh lib/wlan1-dhcp.sh examples/names.txt; do
         fetch "$REPO_RAW/$REF/$f" "$TMP/$f" || rm -f "$TMP/$f"
     done
     SRC=$TMP
@@ -59,17 +59,24 @@ fi
 # ---- зависимости ----
 if [ "$NO_DEPS" = 0 ]; then
     need=""
+    need_wpad=0
     command -v iw >/dev/null 2>&1             || need="$need iw"
     command -v curl >/dev/null 2>&1           || need="$need curl"
     command -v 3proxy >/dev/null 2>&1         || need="$need 3proxy"
-    command -v wpa_supplicant >/dev/null 2>&1 || need="$need wpad-basic-mbedtls"
+    command -v wpa_supplicant >/dev/null 2>&1 || need_wpad=1
     opkg list-installed 2>/dev/null | grep -q '^ip-full ' || need="$need ip-full"   # нужен ip rule ... uidrange
     [ -s /etc/ssl/certs/ca-certificates.crt ] || need="$need ca-bundle"            # проверка сертификатов в wlan1 test
     need="$need $EXTRA_PKGS"
     need=$(echo "$need" | xargs)
-    if [ -n "$need" ]; then
-        echo "ставлю пакеты: $need"
+    if [ -n "$need" ] || [ "$need_wpad" = 1 ]; then
         opkg update || echo "ВНИМАНИЕ: opkg update не удался, пробую с локальным списком"
+        if [ "$need_wpad" = 1 ]; then
+            # имя пакета зависит от версии OpenWrt: берём первый доступный
+            for w in wpad-basic-mbedtls wpad-basic-wolfssl wpad-basic wpad-mini; do
+                if opkg list "$w" 2>/dev/null | grep -q "^$w "; then need="$need $w"; break; fi
+            done
+        fi
+        echo "ставлю пакеты: $need"
         # shellcheck disable=SC2086
         opkg install $need || echo "ВНИМАНИЕ: часть пакетов не установилась — проверьте вывод выше"
         # пакетная служба 3proxy нам не нужна: скрипт запускает свой экземпляр со своим конфигом
@@ -79,9 +86,11 @@ if [ "$NO_DEPS" = 0 ]; then
     else
         echo "нужные пакеты уже установлены"
     fi
+    command -v iptables >/dev/null 2>&1 || echo "ВНИМАНИЕ: нет iptables — режим доверия (trust) работать не будет (рассчитан на fw3/iptables, OpenWrt 21.02)"
+    [ -x /bin/ipcalc.sh ] || echo "ВНИМАНИЕ: нет /bin/ipcalc.sh — обработчик DHCP не сможет добавить маршрут подсети"
     if ! lsmod 2>/dev/null | grep -qE 'rtl8187|mt76|rt2800|ath9k_htc|carl9170|rtl8xxxu|rtl8192'; then
         echo "ПОДСКАЗКА: драйвер USB Wi-Fi адаптера не обнаружен среди загруженных модулей."
-        echo "  Вставьте адаптер и поставьте драйвер, например: opkg install kmod-rtl8187  (см. README)"
+        echo "  Вставьте адаптер и поставьте драйвер, например: opkg install kmod-rt2800-usb (Ralink) или kmod-rtl8187 (см. README)"
     fi
 fi
 
@@ -98,8 +107,16 @@ for lf in wlan1-lib.sh wlan1-dhcp.sh; do
 done
 
 mkdir -p /etc/wlan1 && chmod 700 /etc/wlan1
-if [ ! -f /etc/wlan1/hostnames.txt ] && [ -f "$SRC/examples/hostnames.txt" ]; then
-    cp "$SRC/examples/hostnames.txt" /etc/wlan1/hostnames.txt && echo "создан пример списка имён: /etc/wlan1/hostnames.txt"
+SYNC=$(sed -n 's/^SYNC_DIR=\([^ #]*\).*/\1/p' /usr/lib/wlan1-lib.sh 2>/dev/null | head -n 1)
+if [ -n "$SYNC" ]; then
+    if [ -d "$SYNC" ]; then
+        if [ ! -f "$SYNC/names.txt" ] && [ -f "$SRC/examples/names.txt" ]; then
+            cp "$SRC/examples/names.txt" "$SYNC/names.txt" && echo "создан пример списка имён: $SYNC/names.txt"
+        fi
+    else
+        echo "ПОДСКАЗКА: папка $SYNC (SYNC_DIR в /usr/lib/wlan1-lib.sh) не существует."
+        echo "  Задайте свою в начале wlan1-lib.sh (и PORTS_FILE/LOG_FILE в /usr/bin/wlan1) или создайте её; без names.txt имена будут DESKTOP-XXXXXXX."
+    fi
 fi
 [ -n "$TMP" ] && rm -rf "$TMP"
 

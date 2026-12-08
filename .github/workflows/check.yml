@@ -38,4 +38,6 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
             echo "тег $GITHUB_REF_NAME не совпадает с VERSION=$VERSION"; exit 1
           fi
+          LIB_VERSION=$(sed -n 's/^LIB_VERSION="\(.*\)".*/\1/p' lib/wlan1-lib.sh | head -n1)
+          [ "$LIB_VERSION" = "$VERSION" ] || { echo "LIB_VERSION ($LIB_VERSION) не равна VERSION ($VERSION)"; exit 1; }
           echo "версия $VERSION — ок"
