@@ -4,9 +4,11 @@
 # Подключается из /usr/bin/wlan1 перед разбором команд и переопределяет одноимённые функции.
 
 # ---------- настройки ----------
-LIB_VERSION="1.0.3"                                # версия набора (должна совпадать с VERSION в wlan1)
+LIB_VERSION="1.1.0"                                # версия набора (должна совпадать с VERSION в wlan1)
 SYNC_DIR=/root/syncthing/Zametki_ALL/Other/OWRT   # папка Syncthing: статусы сетей, names.txt, logs/, OldLogs/
 LOG_DIR=$SYNC_DIR/logs
+ARCHIVE_FILE=$SYNC_DIR/scan-archive.txt           # архив сканов: сигнал, канал, ширина, время; время последнего подключения
+MISS_LIST=/tmp/wlan1-missing.list
 OLD_LOG_DIR=$SYNC_DIR/OldLogs
 HOSTS_FILE=$SYNC_DIR/names.txt                    # случайные имена для недоверенных сетей, одно в строке
 SETTLE_SECS=15                                    # через сколько секунд уточнить сигнал и скорость
@@ -388,40 +390,133 @@ scan_passes() {   # $1 = секунд, $2 = probe; при подключённо
     done
 }
 
+# ---------- архив сканов ----------
+# строка: hex_SSID|виден(текст)|сигнал|канал|ширина|подключались(текст)|виден(epoch)|подключались(epoch)
+arch_put() {   # $1=hex $2=виден $3=сигнал $4=канал $5=ширина $6=подключались $7=виден(epoch) $8=подключались(epoch); пустое — не менять
+    [ -n "$1" ] || return 0
+    mkdir -p "$(dirname "$ARCHIVE_FILE")" 2>/dev/null; touch "$ARCHIVE_FILE" 2>/dev/null || return 0
+    ap_tmp=$ARCHIVE_FILE.tmp.$$
+    awk -F'|' -v h="$1" -v a="$2" -v b="$3" -v c="$4" -v d="$5" -v e="$6" -v f7="$7" -v f8="$8" '
+        BEGIN { OFS = "|" }
+        $1 == h { f = 1; if (a != "") $2 = a; if (b != "") $3 = b; if (c != "") $4 = c; if (d != "") $5 = d
+                  if (e != "") $6 = e; if (f7 != "") $7 = f7; if (f8 != "") $8 = f8 }
+        { print }
+        END { if (!f) print h, a, b, c, d, e, f7, f8 }' "$ARCHIVE_FILE" > "$ap_tmp" && mv "$ap_tmp" "$ARCHIVE_FILE" || rm -f "$ap_tmp"
+}
+
+arch_snapshot() {   # после parse_scan: снимок эфира — добавить новые сети, обновить сигнал/канал/ширину/время у известных
+    [ -s "$SCAN_LIST" ] || return 0
+    mkdir -p "$(dirname "$ARCHIVE_FILE")" 2>/dev/null; touch "$ARCHIVE_FILE" 2>/dev/null || return 0
+    as_ts=""; as_ep=""
+    if [ "$(date +%s)" -gt "$MIN_VALID_TIME" ]; then as_ts=$(date "+$LOG_DATE_FMT"); as_ep=$(date +%s); fi   # часы не синхронизированы — время не трогаем
+    as_tmp=$ARCHIVE_FILE.tmp.$$
+    awk -F'|' -v ts="$as_ts" -v ep="$as_ep" '
+        BEGIN { OFS = "|" }
+        FILENAME == ARGV[1] { rec[$1] = $0; ord[++n] = $1; next }
+        { hex = $7; if (hex == "" || (hex in cur)) next
+          cur[hex] = 1
+          known = (hex in rec)   # проверка ДО обращения к rec[hex]: обращение создаёт элемент
+          split(known ? rec[hex] : "", f, "|")
+          st = (ts != "") ? ts : f[2]; se = (ep != "") ? ep : f[7]
+          if (!known) ord[++n] = hex
+          rec[hex] = hex OFS st OFS $2 OFS $4 OFS $5 OFS f[6] OFS se OFS f[8] }
+        END { for (i = 1; i <= n; i++) print rec[ord[i]] }' "$ARCHIVE_FILE" "$SCAN_LIST" > "$as_tmp" && mv "$as_tmp" "$ARCHIVE_FILE" || rm -f "$as_tmp"
+}
+
+arch_connected() {   # $1 = файл профиля: запомнить время удачного подключения и текущие сигнал/канал/ширину
+    ac_hex=$(profile_hex "$1"); [ -n "$ac_hex" ] || return 0
+    [ "$(date +%s)" -gt "$MIN_VALID_TIME" ] || return 0   # часы не синхронизированы — время не пишем
+    ac_sig=$(link_info | sed -n 's/^[[:space:]]*signal: \(-\{0,1\}[0-9]*\).*/\1/p' | head -n1)
+    ac_cw=$(iw dev "$IF" info 2>/dev/null | sed -n 's/^[[:space:]]*channel \([0-9]*\) .*width: \([0-9]*\) MHz.*/\1|\2/p' | head -n1)
+    ac_ts=$(date "+$LOG_DATE_FMT"); ac_ep=$(date +%s)
+    arch_put "$ac_hex" "$ac_ts" "$ac_sig" "${ac_cw%%|*}" "${ac_cw#*|}" "$ac_ts" "$ac_ep" "$ac_ep"
+}
+
+arch_get() { awk -F'|' -v h="$1" '$1 == h { print; exit }' "$ARCHIVE_FILE" 2>/dev/null; }
+
+arch_conn_fallback() {   # время подключения из файла статуса сети (данные до появления архива)
+    for sf in "$SYNC_DIR/$1-trusted.txt" "$SYNC_DIR/$1-not_trusted.txt"; do
+        [ -f "$sf" ] || continue
+        sv=$(sed -n 's/^Последнее подключение:[[:space:]]*//p' "$sf" | head -n1)
+        [ -n "$sv" ] || continue
+        printf '%s\n' "$sv" | sed 's/^\([0-9]\{4\}\)-\([0-9]\{2\}\)-\([0-9]\{2\}\) \([0-9]\{2\}\):\([0-9]\{2\}\):\([0-9]\{2\}\).*/\1.\3.\2 \4-\5-\6/'
+        return 0
+    done
+}
+
+scan_missing_block() {   # блок «Сохранённые, но не обнаруженные»; пишет $MISS_LIST: номер|профиль|hex
+    : > "$MISS_LIST"; : > /tmp/wlan1-missing.raw
+    for f in "$DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        sm_name=$(basename "$f" .conf); sm_hex=$(profile_hex "$f")
+        [ -n "$sm_hex" ] || continue
+        awk -F'|' -v h="$sm_hex" '$7 == h { f = 1; exit } END { exit !f }' "$SCAN_LIST" && continue   # в эфире найдена
+        sm_ce=$(arch_get "$sm_hex" | cut -d'|' -f8)
+        printf '%012d|%s|%s\n' "${sm_ce:-0}" "$sm_name" "$sm_hex" >> /tmp/wlan1-missing.raw
+    done
+    [ -s /tmp/wlan1-missing.raw ] || return 0
+    sort -r /tmp/wlan1-missing.raw > /tmp/wlan1-missing.sorted
+    sm_k=$(awk -F'|' '{ if ($1 + 0 > m) m = $1 + 0 } END { print m + 0 }' "$SCAN_LIST")
+    echo
+    echo "Сохранённые, но не обнаруженные (данные из архива, для справки):"
+    printf " %2s  %-${SCAN_COL}s %4s  %2s  %3s  %s  %s\n" "#" "SSID" "dBm" "ch" "MHz" "подключались       " "виден"
+    while IFS='|' read -r sm_ce sm_name sm_hex; do
+        sm_k=$((sm_k+1))
+        sm_rec=$(arch_get "$sm_hex")
+        sm_sig=$(echo "$sm_rec" | cut -d'|' -f3); sm_ch=$(echo "$sm_rec" | cut -d'|' -f4); sm_w=$(echo "$sm_rec" | cut -d'|' -f5)
+        sm_seen=$(echo "$sm_rec" | cut -d'|' -f2); sm_ct=$(echo "$sm_rec" | cut -d'|' -f6)
+        [ -n "$sm_ct" ] || sm_ct=$(arch_conn_fallback "$sm_name")
+        printf ' %2s  %s %4s  %2s  %3s  %-19s  %s\n' "$sm_k" "$(ssid_cell "$sm_hex" "$SCAN_COL")" "${sm_sig:--}" "${sm_ch:--}" "${sm_w:--}" "${sm_ct:--}" "${sm_seen:--}"
+        echo "$sm_k|$sm_name|$sm_hex" >> "$MISS_LIST"
+    done < /tmp/wlan1-missing.sorted
+    echo "(сигнал, канал и ширина — из последнего скана, где сеть была видна; обновляются при каждом сканировании: $ARCHIVE_FILE)"
+}
+
 cmd_scan() {
     [ -d "/sys/class/net/$IF" ] || { echo "интерфейс $IF не найден"; exit 1; }
     T="${1:-$SCAN_SECS}"
     case "$T" in ''|*[!0-9]*) echo "использование: wlan1 scan [секунд]"; exit 1;; esac
-    WAS_DOWN=0
-    if ! ip link show "$IF" | grep -q '[<,]UP[,>]'; then
-        WAS_DOWN=1; mac_scan
-        ip link set "$IF" up; sleep 1
+    while :; do
+        WAS_DOWN=0
+        if ! ip link show "$IF" | grep -q '[<,]UP[,>]'; then
+            WAS_DOWN=1; mac_scan
+            ip link set "$IF" up; sleep 1
+        fi
+        printf 'сканирую эфир ~%s с ' "$T"
+        scan_passes "$T"
+        echo
+        [ $WAS_DOWN = 1 ] && ip link set "$IF" down
+        if [ ! -s "$SCAN_RAW" ]; then
+            echo "скан ничего не вернул: адаптер не отвечает на сканирование."
+            echo "попробуй: wlan1 off; wlan1 reset   (программный перезапуск USB-адаптера)"
+            exit 1
+        fi
+        parse_scan
+        [ -s "$SCAN_LIST" ] || { echo "сетей не найдено"; exit 1; }
+        arch_snapshot
+        curp=$(cur_profile); curhex=""; [ -n "$curp" ] && curhex=$(profile_hex "$DIR/$curp.conf")
+        echo
+        printf " %2s  %-${SCAN_COL}s %4s  %2s  %3s  %s\n" "#" "SSID" "dBm" "ch" "MHz" "security"
+        while IFS='|' read -r n sig ssid ch w sec hex; do
+            note=""; case "$sec" in WPA3|EAP|WEP) note="  (не поддерживается)";; esac
+            [ -n "$(saved_profile "$hex" "$ssid")" ] && note="$note  [sav]"
+            mark=" "; [ -n "$curhex" ] && [ "$hex" = "$curhex" ] && mark="*"
+            printf '%s%2s  %s %4s  %2s  %3s  %s%s\n' "$mark" "$n" "$(ssid_cell "$hex" "$SCAN_COL")" "$sig" "$ch" "$w" "$sec" "$note"
+        done < "$SCAN_LIST"
+        echo "(* подключены сейчас; [sav] сохранена; MHz ширина канала точки; wlan1 scan 20 дольше и тщательнее)"
+        scan_missing_block
+        [ "$SCAN_STUCK" = 1 ] && echo "(!) адаптер перестал отвечать на скан; если подключение не работает: wlan1 off; wlan1 reset"
+        echo
+        printf 'Номер сети (0 - скан заново; Enter - выход без подключения): '; read -r N
+        case "$N" in 0) continue ;; ''|q|Q) exit 0 ;; esac
+        break
+    done
+    MISS=$(awk -F'|' -v n="$N" '$1 == n { print $2; exit }' "$MISS_LIST" 2>/dev/null)
+    if [ -n "$MISS" ]; then   # выбрана сохранённая сеть, которой сейчас нет в эфире
+        [ "$MISS" = "$curp" ] && { echo "уже подключены к $MISS"; exit 0; }
+        echo "сеть $MISS сейчас не обнаружена в эфире — пробую подключиться (точка может не найтись)"
+        cmd_on "$MISS"; exit 0
     fi
-    printf 'сканирую эфир ~%s с ' "$T"
-    scan_passes "$T"
-    echo
-    [ $WAS_DOWN = 1 ] && ip link set "$IF" down
-    if [ ! -s "$SCAN_RAW" ]; then
-        echo "скан ничего не вернул: адаптер не отвечает на сканирование."
-        echo "попробуй: wlan1 off; wlan1 reset   (программный перезапуск USB-адаптера)"
-        exit 1
-    fi
-    parse_scan
-    [ -s "$SCAN_LIST" ] || { echo "сетей не найдено"; exit 1; }
-    curp=$(cur_profile); curhex=""; [ -n "$curp" ] && curhex=$(profile_hex "$DIR/$curp.conf")
-    echo
-    printf " %2s  %-${SCAN_COL}s %4s  %2s  %3s  %s\n" "#" "SSID" "dBm" "ch" "MHz" "security"
-    while IFS='|' read -r n sig ssid ch w sec hex; do
-        note=""; case "$sec" in WPA3|EAP|WEP) note="  (не поддерживается)";; esac
-        [ -n "$(saved_profile "$hex" "$ssid")" ] && note="$note  [sav]"
-        mark=" "; [ -n "$curhex" ] && [ "$hex" = "$curhex" ] && mark="*"
-        printf '%s%2s  %s %4s  %2s  %3s  %s%s\n' "$mark" "$n" "$(ssid_cell "$hex" "$SCAN_COL")" "$sig" "$ch" "$w" "$sec" "$note"
-    done < "$SCAN_LIST"
-    echo "(* подключены сейчас; [sav] сохранена; MHz ширина канала точки; wlan1 scan 20 дольше и тщательнее)"
-    [ "$SCAN_STUCK" = 1 ] && echo "(!) адаптер перестал отвечать на скан; если подключение не работает: wlan1 off; wlan1 reset"
-    echo
-    printf 'Номер сети (0 или Enter - выход без подключения): '; read -r N
-    case "$N" in ''|0|q|Q) exit 0 ;; esac
     LINE=$(awk -F'|' -v n="$N" '$1 == n' "$SCAN_LIST")
     [ -n "$LINE" ] || { echo "нет такого номера"; exit 1; }
     SSID=$(echo "$LINE" | cut -d'|' -f3)
@@ -480,6 +575,7 @@ cmd_saved_scan() {
     [ $WAS_DOWN = 1 ] && ip link set "$IF" down
     [ -s "$SCAN_RAW" ] || { echo "скан ничего не вернул: wlan1 off; wlan1 reset"; exit 1; }
     parse_scan
+    arch_snapshot
     : > /tmp/wlan1-saved.found; : > /tmp/wlan1-saved.miss
     for f in "$DIR"/*.conf; do
         [ -f "$f" ] || continue
