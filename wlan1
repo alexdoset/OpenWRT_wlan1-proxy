@@ -1,6 +1,6 @@
 #!/bin/sh
 # wlan1 on [сеть] | off | status | scan [сек] | add <сеть> | del <сеть> | list | saved [scan [сек]] | test [адрес] | version | <сеть> | --install
-VERSION="1.0.2"
+VERSION="1.0.3"
 IF=wlan1
 DIR=/etc/wlan1
 DEF_NET=Bob
@@ -23,6 +23,7 @@ DNS_MAIN="1.1.1.1 8.8.8.8"
 DHCP_HOOK=/usr/lib/wlan1-dhcp.sh   # обработчик событий udhcpc
 DHCP_WAIT=45             # сколько секунд ждать адрес от DHCP
 DHCP_FALLBACK=1          # DHCP предложил адрес, но не подтвердил: проверить и взять его вручную (1/0)
+FORCE_20MHZ=0            # 1 = работать на канале 20 МГц, не 40 (устойчивее при помехах; wpa_supplicant disable_ht40)
 ALLOW="192.168.100.0/24,172.29.0.0/16"
 LISTEN_IFS="br-lan zthnhc7zqq"
 RUN=/var/run
@@ -433,7 +434,7 @@ cmd_off() {
     ip -4 addr flush dev "$IF" 2>/dev/null
     ip link set "$IF" down 2>/dev/null; iw dev "$IF" set bitrates 2>/dev/null
     for d in $LISTEN_IFS; do sysctl -w net.ipv4.conf.$d.arp_ignore=0 >/dev/null 2>&1; done
-    rm -f "$PX_CFG" "$NET_FILE" "$DNS_FILE" "$NETPORT_FILE" "$NETSSID_FILE" "$EXTIP_FILE" "$STATIC_FILE"
+    rm -f "$PX_CFG" "$NET_FILE" "$DNS_FILE" "$NETPORT_FILE" "$NETSSID_FILE" "$EXTIP_FILE" "$STATIC_FILE" "$RUN/wlan1-wpa.conf"
     [ "$1" = quiet ] || echo "wlan1: OFF (отключён от сети, интерфейс опущен)"
 }
 
@@ -455,8 +456,22 @@ cmd_on() {
     ip link set "$IF" up || { echo "не удалось поднять $IF"; cmd_off quiet; exit 1; }
     B_OK=$(logread | grep -c "$IF: CTRL-EVENT-CONNECTED")
     B_BAD=$(logread | grep -cE "$IF: .*(WRONG_KEY|4-Way Handshake failed|auth-failed)")
-    wpa_supplicant -B -s -i "$IF" -D nl80211 -c "$CONF" -P "$WPA_PID" >/dev/null 2>&1 \
-        || { echo "wpa_supplicant не запустился"; cmd_off quiet; exit 1; }
+    WPA_CONF=$CONF
+    if [ "$FORCE_20MHZ" = 1 ] && ! grep -q 'disable_ht40' "$CONF"; then   # копия профиля с ограничением ширины канала
+        WPA_CONF=$RUN/wlan1-wpa.conf
+        ( umask 077; awk '{print} /network[[:space:]]*=[[:space:]]*\{/ {print "\tdisable_ht40=1"}' "$CONF" > "$WPA_CONF" )
+        echo "(ширина канала ограничена 20 МГц: FORCE_20MHZ=1)"
+    fi
+    if ! wpa_supplicant -B -s -i "$IF" -D nl80211 -c "$WPA_CONF" -P "$WPA_PID" >/dev/null 2>&1; then
+        if [ "$WPA_CONF" != "$CONF" ]; then
+            echo "(wpa_supplicant не принял disable_ht40 — запускаю без ограничения ширины канала)"
+            rm -f "$WPA_CONF"; WPA_CONF=$CONF
+            wpa_supplicant -B -s -i "$IF" -D nl80211 -c "$CONF" -P "$WPA_PID" >/dev/null 2>&1 \
+                || { echo "wpa_supplicant не запустился"; cmd_off quiet; exit 1; }
+        else
+            echo "wpa_supplicant не запустился"; cmd_off quiet; exit 1
+        fi
+    fi
     echo "подключаюсь к $NET..."
     i=0; OK=0
     while [ $i -lt 25 ]; do
@@ -524,6 +539,8 @@ cmd_on() {
     echo "$NET" > "$NET_FILE"; echo "$NET" > "$DIR/.last"
     sleep 1
     alive "$PX_PID" || echo "ВНИМАНИЕ: 3proxy не запустился (лог: $RUN/wlan1-3proxy.log)"
+    GW=$(ip route show table "$TBL" 2>/dev/null | awk '/^default/{print $3; exit}')
+    [ -n "$GW" ] && ping -c 1 -W 2 -I "$UP_IP" "$GW" >/dev/null 2>&1   # прогрев: ARP шлюза до первой проверки
     rm -f "$EXTIP_FILE"
     cmd_status
     log_event connected "$NSSID" "$(link_info | sed -n 's/^[[:space:]]*signal: //p')" "$(cat "$EXTIP_FILE" 2>/dev/null)"
@@ -554,11 +571,19 @@ net_report() {   # $1 = IP на wlan1; печатает строки "интер
     ( if ping -c 2 -W 3 -I "$ck_src" 9.9.9.9 >/dev/null 2>&1 \
          || ping -c 2 -W 3 -I "$ck_src" 8.8.8.8 >/dev/null 2>&1; then echo ok > "$CHK_DIR/ping"; fi ) &
     ck_pids="$ck_pids $!"
-    # 4) google.com ЧЕРЕЗ ПРОКСИ: имя резолвит сам 3proxy (заодно проверка DNS прокси)
+    # 4) через ПРОКСИ: сначала 1.1.1.1 по IP (без DNS), затем google.com по имени (имя резолвит 3proxy);
+    #    при сбое google и рабочем IP — одна повторная попытка (первый запрос прогревает DNS и ARP)
     if alive "$PX_PID" && [ -n "$ck_px" ]; then
-        ( curl -4 -s -m "$((CHK_T+4))" -o /dev/null -w '%{http_code}' \
-            --socks5-hostname "$ck_px:$SOCKS_PORT" http://www.google.com/generate_204 \
-            > "$CHK_DIR/g" 2>/dev/null; echo $? > "$CHK_DIR/g.rc" ) &
+        ( px="$ck_px:$SOCKS_PORT"
+          curl -4 -s -m 6 -o /dev/null -w '%{http_code}' --socks5 "$px" http://1.1.1.1/cdn-cgi/trace \
+              > "$CHK_DIR/pi" 2>/dev/null; echo $? > "$CHK_DIR/pi.rc"
+          curl -4 -s -m "$CHK_T" -o /dev/null -w '%{http_code}' --socks5-hostname "$px" http://www.google.com/generate_204 \
+              > "$CHK_DIR/g" 2>/dev/null; rc=$?; echo "$rc" > "$CHK_DIR/g.rc1"; echo 1 > "$CHK_DIR/g.n"
+          if [ "$rc" != 0 ] && [ "$(cat "$CHK_DIR/pi.rc")" = 0 ]; then
+              curl -4 -s -m "$CHK_T" -o /dev/null -w '%{http_code}' --socks5-hostname "$px" http://www.google.com/generate_204 \
+                  > "$CHK_DIR/g" 2>/dev/null; rc=$?; echo 2 > "$CHK_DIR/g.n"
+          fi
+          echo "$rc" > "$CHK_DIR/g.rc" ) &
         ck_pids="$ck_pids $!"
     fi
     wait $ck_pids
@@ -572,7 +597,7 @@ net_report() {   # $1 = IP на wlan1; печатает строки "интер
 
     if [ -n "$ck_ext" ]; then
         echo "  интернет: есть, IP - $ck_ext"
-    elif [ "$ck_g" = 204 ]; then
+    elif [ "$ck_g" = 204 ] || { [ "$(cat "$CHK_DIR/pi.rc" 2>/dev/null)" = 0 ] && [ "$(cat "$CHK_DIR/pi" 2>/dev/null)" != 000 ]; }; then
         echo "  интернет: есть, IP - не определён (сервисы определения IP не ответили)"
     elif [ -f "$CHK_DIR/ping" ]; then
         echo "  интернет: ping проходит, а HTTP нет (портал авторизации / блокировка?)"
@@ -581,20 +606,31 @@ net_report() {   # $1 = IP на wlan1; печатает строки "интер
     fi
     command -v curl >/dev/null 2>&1 || echo "  (curl не установлен: opkg install curl — без него HTTP-проверки не работают)"
 
+    ck_pi=$(cat "$CHK_DIR/pi" 2>/dev/null); ck_pirc=$(cat "$CHK_DIR/pi.rc" 2>/dev/null)
+    ck_gn=$(cat "$CHK_DIR/g.n" 2>/dev/null); ck_rc1=$(cat "$CHK_DIR/g.rc1" 2>/dev/null)
+    ck_ipok=0; [ "$ck_pirc" = 0 ] && [ -n "$ck_pi" ] && [ "$ck_pi" != 000 ] && ck_ipok=1
+
     if [ -z "$ck_px" ] || ! alive "$PX_PID"; then
         echo "  google.com - не проверен (прокси не запущен)"
-    elif [ "$ck_g" = 204 ]; then
-        echo "  google.com - доступен"
+        echo "  1.1.1.1 - не проверен (прокси не запущен)"
     else
-        case "$ck_rc" in
-            0)   ck_why="HTTP $ck_g — подмена/портал?" ;;
-            7)   ck_why="нет соединения с прокси или через него" ;;
-            28)  ck_why="таймаут" ;;
-            97)  ck_why="прокси не смог открыть соединение: DNS или блокировка" ;;
-            127) ck_why="curl не установлен" ;;
-            *)   ck_why="curl rc=$ck_rc" ;;
-        esac
-        echo "  google.com - не доступен ($ck_why)"
+        if [ "$ck_g" = 204 ]; then
+            if [ "$ck_gn" = 2 ]; then echo "  google.com - доступен (со 2-й попытки; первая: $(curl_why "$ck_rc1"))"
+            else echo "  google.com - доступен"; fi
+        else
+            case "$ck_rc" in
+                0)   ck_why="HTTP $ck_g — подмена/портал?" ;;
+                7)   ck_why="нет соединения с прокси или через него" ;;
+                28)  ck_why="таймаут" ;;
+                97)  ck_why="прокси не смог открыть соединение: DNS или блокировка" ;;
+                127) ck_why="curl не установлен" ;;
+                *)   ck_why="curl rc=$ck_rc" ;;
+            esac
+            [ "$ck_ipok" = 1 ] && ck_why="$ck_why; по IP доступно — вероятно, DNS прокси или нестабильный канал"
+            echo "  google.com - не доступен ($ck_why)"
+        fi
+        if [ "$ck_ipok" = 1 ]; then echo "  1.1.1.1 - доступен (по IP, через прокси)"
+        else echo "  1.1.1.1 - не доступен (по IP, через прокси: $(curl_why "${ck_pirc:-?}"))"; fi
     fi
 }
 
@@ -801,7 +837,12 @@ wlan1 $VERSION${LIB_VERSION:+ (lib $LIB_VERSION)} — использование
                       «НЕТ» — не ответило ничего (баланс, тариф, портал, фильтрация)
   google.com - доступен / не доступен
                       запрос http://www.google.com/generate_204 ЧЕРЕЗ прокси wlan1 (SOCKS5, имя
-                      разрешает прокси): заодно проверяет DNS прокси; причина — в скобках
+                      разрешает прокси): заодно проверяет DNS прокси; причина — в скобках.
+                      Если первый запрос не прошёл, а путь по IP работает — одна повторная попытка
+                      («доступен (со 2-й попытки)» — признак нестабильного канала в начале сессии)
+  1.1.1.1 - доступен / не доступен
+                      запрос к 1.1.1.1 ЧЕРЕЗ тот же прокси, но по IP (без DNS): если google не
+                      открылся, а 1.1.1.1 доступен — виноват DNS прокси или нестабильность канала
   прокси:             постоянные порты SOCKS5 :$SOCKS_PORT и HTTP :$HTTP_PORT
   прокси сети:        порт этой сети из списка портов (см. ниже)
   (в меню статус выводится без сетевых проверок — чтобы меню не тормозило)
@@ -853,6 +894,12 @@ wlan1 $VERSION${LIB_VERSION:+ (lib $LIB_VERSION)} — использование
   (.1, .254, .2, .100 той же подсети) и идёт ли трафик в интернет. DHCP при этом продолжает попытки в
   фоне и заменит адрес настоящим. В status пометка «[задан вручную]». Причина отказа печатается с
   сигналом и потерями кадров.
+
+слабый сигнал и ширина канала
+  Ширину канала (20/40 МГц) задаёт точка доступа; клиент сам её не снижает (rate control меняет только
+  скорость MCS). FORCE_20MHZ=1 запрещает клиенту HT40 (disable_ht40 в копии профиля) — на 2.4 ГГц это
+  часто уменьшает повторы кадров при помехах. Если wpa_supplicant параметр не примет, подключение идёт
+  как обычно. Проверка: в status в строке «скорость» не должно быть «40MHz».
 
 порт прокси по сети
   Дополнительный прокси ($NET_PROXY_TYPE), порт которого зависит от сети (SSID). Список портов:
