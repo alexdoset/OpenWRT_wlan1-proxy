@@ -4,7 +4,7 @@
 # Подключается из /usr/bin/wlan1 перед разбором команд и переопределяет одноимённые функции.
 
 # ---------- настройки ----------
-LIB_VERSION="1.0.1"                                # версия набора (должна совпадать с VERSION в wlan1)
+LIB_VERSION="1.0.2"                                # версия набора (должна совпадать с VERSION в wlan1)
 SYNC_DIR=/root/syncthing/Zametki_ALL/Other/OWRT   # папка Syncthing: статусы сетей, names.txt, logs/, OldLogs/
 LOG_DIR=$SYNC_DIR/logs
 OLD_LOG_DIR=$SYNC_DIR/OldLogs

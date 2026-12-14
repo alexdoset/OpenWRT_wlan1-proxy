@@ -26,6 +26,7 @@ case "$1" in
     clear_rules
     ip rule add pref $PREF from "$ip" lookup $TBL
     ip rule add pref $PREF uidrange $PX_UID-$PX_UID lookup $TBL
-    echo "$dns" > $RUN/wlan1.dns ;;
+    echo "$dns" > $RUN/wlan1.dns
+    rm -f $RUN/wlan1.static ;;   # настоящий адрес от DHCP заменил заданный вручную
 esac
 exit 0
