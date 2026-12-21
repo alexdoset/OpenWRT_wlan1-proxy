@@ -1,5 +1,6 @@
 #!/bin/sh
 # shellcheck disable=SC2154
+# SPDX-License-Identifier: Unlicense
 # /usr/lib/wlan1-dhcp.sh -- обработчик событий udhcpc для wlan1 (запускается как udhcpc -s).
 # Ставит адрес, маршруты в отдельную таблицу и правила "трафик 3proxy -> таблица wlan1", кладёт DNS сети в /var/run/wlan1.dns.
 IF=wlan1; TBL=100; PREF=100; PX_UID=10800

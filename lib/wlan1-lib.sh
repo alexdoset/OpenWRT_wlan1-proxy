@@ -1,10 +1,11 @@
 # shellcheck shell=sh disable=SC2154,SC2034,SC1090
+# SPDX-License-Identifier: Unlicense
 # /usr/lib/wlan1-lib.sh -- расширение для /usr/bin/wlan1:
 # доверенные сети (trust), журнал подключений, файлы статуса сетей, имена из names.txt.
 # Подключается из /usr/bin/wlan1 перед разбором команд и переопределяет одноимённые функции.
 
 # ---------- настройки ----------
-LIB_VERSION="1.1.0"                                # версия набора (должна совпадать с VERSION в wlan1)
+LIB_VERSION="1.1.1"                                # версия набора (должна совпадать с VERSION в wlan1)
 SYNC_DIR=/root/syncthing/Zametki_ALL/Other/OWRT   # папка Syncthing: статусы сетей, names.txt, logs/, OldLogs/
 LOG_DIR=$SYNC_DIR/logs
 ARCHIVE_FILE=$SYNC_DIR/scan-archive.txt           # архив сканов: сигнал, канал, ширина, время; время последнего подключения

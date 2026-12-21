@@ -1,6 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: Unlicense
 # wlan1 on [сеть] | off | status | scan [сек] | add <сеть> | del <сеть> | list | saved [scan [сек]] | test [адрес] | version | <сеть> | --install
-VERSION="1.1.0"
+VERSION="1.1.1"
 IF=wlan1
 DIR=/etc/wlan1
 DEF_NET=Bob

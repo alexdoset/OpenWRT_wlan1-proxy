@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Unlicense
 # Установщик wlan1 для OpenWrt: зависимости (opkg) + файлы + каталог профилей.
 #
 #   sh install.sh [--no-deps] [--pkgs "пакет1 пакет2"] [--ref ветка|тег]

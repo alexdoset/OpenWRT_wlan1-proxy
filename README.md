@@ -8,7 +8,8 @@
 > (unless the network is marked trusted), and exposes that uplink *only* through 3proxy (SOCKS5 `:10800`, HTTP `:10801` and a per-SSID port) using policy routing by UID,
 > so nothing else leaks into it. Includes status with external IP, connectivity checks, `wlan1 test`, session and connection logs. Documentation below is in Russian.
 
-- Версия: `wlan1 version` (сейчас **1.1.0**), история — [CHANGELOG.md](CHANGELOG.md)
+- Лицензия: [Unlicense](LICENSE) — общественное достояние, делайте с проектом что угодно
+- Версия: `wlan1 version` (сейчас **1.1.1**), история — [CHANGELOG.md](CHANGELOG.md)
 - Проверено: ZBT-WE826, OpenWrt 21.02.7 (`ramips/mt7620`, `mipsel_24kc`), `3proxy` 0.9.4, `curl` 7.83.1, `iw` 5.9, `wpad-mini`, USB-адаптер Ralink RT3070 (`148f:3070`)
 - Рассчитано на **fw3 + iptables** (OpenWrt 21.02). Режим доверия на 22.03+ (fw4/nftables) не проверялся.
 
@@ -91,7 +92,7 @@ sh /tmp/install.sh
 |---|---|
 | `--no-deps` | не вызывать `opkg`, только скопировать файлы |
 | `--pkgs "kmod-rt2800-usb"` | дополнительные пакеты (например, драйвер адаптера) |
-| `--ref v1.1.0` | взять файлы из тега/ветки вместо `main` |
+| `--ref v1.1.1` | взять файлы из тега/ветки вместо `main` |
 
 ### Вариант 2. Из клона репозитория
 
@@ -108,7 +109,7 @@ sh ./wlan1 --install     # копирует себя в /usr/bin/wlan1, дела
 ```
 
 `--install` повторно запускают для обновления. Если рядом лежат `wlan1-lib.sh` и `wlan1-dhcp.sh` (в `lib/` или в той же папке), они тоже копируются в `/usr/lib`.
-Проверить, что установлены согласованные версии: `wlan1 version` → `wlan1 1.1.0 (lib 1.1.0)`.
+Проверить, что установлены согласованные версии: `wlan1 version` → `wlan1 1.1.1 (lib 1.1.1)`.
 
 Автозапуск при загрузке в репозиторий не входит. Если нужен, добавьте `wlan1 on` в `/etc/rc.local` (после паузы на появление адаптера).
 
@@ -599,4 +600,5 @@ CHANGELOG.md               история версий
   Сделайте так же (`uci show firewall | grep -iE "wlan1|upstream"`, `iptables -S INPUT`) и проверьте с устройства из чужой сети, что порты роутера на адресе wlan1 закрыты.
 - Режим доверия открывает роутер и локальную сеть для всей подсети чужой сети — только для сетей под вашим контролем.
 - Токены GitHub и любые секреты в репозиторий не добавляются; в скриптах их нет.
-- Лицензия пока не выбрана.
+- **Лицензия: [Unlicense](LICENSE)** — проект отдан в общественное достояние: копируйте, меняйте, публикуйте, используйте и продавайте без разрешений и обязательств, упоминать автора не нужно. Гарантий никаких («как есть»).
+  Сторонние пакеты (`3proxy`, `wpad`, `curl` и др.) в репозиторий не входят, ставятся отдельно и имеют собственные лицензии.
